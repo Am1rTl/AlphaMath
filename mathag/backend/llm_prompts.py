@@ -38,11 +38,26 @@ def generate_strategies_llm(problem: str) -> List[Dict[str, Any]]:
     return response.get("strategies") or []
 
 
-def generate_refinements_llm(problem: str, strategy: str, context: str = "") -> List[Dict[str, Any]]:
+def generate_refinements_llm(
+    problem: str,
+    strategy: str,
+    context: str = "",
+    hints: Optional[List[Dict[str, str]]] = None,
+) -> List[Dict[str, Any]]:
+    hints = hints or []
+    if hints:
+        hints_text = "Use these Mathlib theorems if helpful:\n" + "\n".join(
+            [f"- {hint.get('name')}: {hint.get('statement')}" for hint in hints]
+        )
+    else:
+        hints_text = ""
+
     user_prompt = f"""
     You are AlphaProof's planner. The theorem is: {problem}
     The current strategy is: {strategy}
     {f"Existing Lean context:\n{context}\n" if context else ""}
+
+    {hints_text}
 
     Break this strategy into exactly 3 concrete Lean sub-goals or tactics.
     Each sub-goal must include:

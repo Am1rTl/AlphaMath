@@ -3,8 +3,12 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+import json
 import math
+from typing import Any, Dict, List, Optional, Tuple
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 from lean_server import LeanServerProcess
 from llm_prompts import (
@@ -67,6 +71,45 @@ class SearchManager:
     def __init__(self, lean_root: Path):
         self.sessions: Dict[str, SearchSession] = {}
         self.lean_root = lean_root
+        self.index_path = BASE_DIR / "backend" / "mathlib_index.json"
+        self.mathlib_docs: List[Dict[str, str]] = []
+        self.vectorizer: Optional[TfidfVectorizer] = None
+        self.tfidf_matrix = None
+        self._load_search_index()
+
+    def _load_search_index(self):
+        try:
+            if self.index_path.exists():
+                with open(self.index_path, "r", encoding="utf-8") as fh:
+                    self.mathlib_docs = json.load(fh)
+                corpus = [
+                    f"{doc.get('name', '')} {doc.get('statement', '')}".strip()
+                    for doc in self.mathlib_docs
+                ]
+                if corpus:
+                    self.vectorizer = TfidfVectorizer(stop_words="english")
+                    self.tfidf_matrix = self.vectorizer.fit_transform(corpus)
+                    print(f"[RAG] Loaded {len(corpus)} mathlib entries.")
+            else:
+                print("[RAG] mathlib_index.json not found.")
+        except Exception as exc:
+            print(f"[RAG] Initialization error: {exc}")
+
+    def _retrieve_hints(self, query: str, top_k: int = 3) -> List[Dict[str, str]]:
+        if not self.vectorizer or not self.tfidf_matrix or not query:
+            return []
+        try:
+            query_vec = self.vectorizer.transform([query])
+            scores = cosine_similarity(query_vec, self.tfidf_matrix).flatten()
+            top_indices = scores.argsort()[::-1][:top_k]
+            hints = []
+            for idx in top_indices:
+                if scores[idx] > 0.05:
+                    hints.append(self.mathlib_docs[idx])
+            return hints
+        except Exception as exc:
+            print(f"[RAG] Retrieval error: {exc}")
+            return []
 
     def create_session(self, problem: str, beam_width: int = 3) -> SearchSession:
         session_id = uuid.uuid4().hex
@@ -172,8 +215,20 @@ class SearchManager:
     def _expand_refinements(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry(f"Expanding strategy: {node.name}", "info"))
         context = node.details
+        hints = self._retrieve_hints(f"{session.problem} {node.details}")
+        if hints:
+            session.logs.append(
+                _log_entry(
+                    f"RAG hints: {', '.join(h['name'] for h in hints if h.get('name'))}", "system"
+                )
+            )
         try:
-            refinements = generate_refinements_llm(session.problem, node.details, context=context)
+            refinements = generate_refinements_llm(
+                session.problem,
+                node.details,
+                context=context,
+                hints=hints,
+            )
         except Exception as exc:
             session.logs.append(_log_entry(f"Refinement failed: {exc}", "error"))
             node.status = "failed"
