@@ -1,3 +1,5 @@
+import argparse
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -11,13 +13,26 @@ from search_manager import SearchManager
 
 load_dotenv()
 
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "-d",
+    "--debug-log",
+    action="store_true",
+    help="Enable detailed agent logging.",
+)
+args, _ = parser.parse_known_args()
+
+logging.basicConfig(level=logging.INFO if args.debug_log else logging.WARNING)
+logger = logging.getLogger("mathag.agent")
+logger.setLevel(logging.INFO if args.debug_log else logging.WARNING)
+
 BASE_DIR = Path(__file__).resolve().parents[1]
 LEAN_ROOT = BASE_DIR / "Lean"
 
 app = Flask(__name__, static_folder="../static", template_folder="../templates")
 CORS(app, resources={r"/api/*": {"origins": "*"}})
 
-search_manager = SearchManager(LEAN_ROOT)
+search_manager = SearchManager(LEAN_ROOT, logger=logger)
 
 
 @app.route("/api/health", methods=["GET"])
@@ -85,4 +100,4 @@ def legacy_refinements():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=True)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=args.debug_log)

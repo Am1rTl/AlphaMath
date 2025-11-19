@@ -32,8 +32,7 @@ def generate_strategies_llm(problem: str) -> List[Dict[str, Any]]:
         [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
-        ],
-        max_tokens=800,
+        ]
     )
     return response.get("strategies") or []
 
@@ -74,8 +73,7 @@ def generate_refinements_llm(
                 "content": "You translate strategies into concrete Lean proof tasks.",
             },
             {"role": "user", "content": user_prompt},
-        ],
-        max_tokens=700,
+        ]
     )
     return response.get("refinements") or []
 
@@ -98,8 +96,7 @@ def formalize_llm(problem: str, tactic: str, context: str = "") -> Dict[str, str
                 "content": "You translate sub-goals into Lean 4 proofs.",
             },
             {"role": "user", "content": user_prompt},
-        ],
-        max_tokens=900,
+        ]
     )
     return {
         "code": response.get("code", ""),
@@ -142,8 +139,7 @@ def repair_llm(
                 "content": "You are a Lean 4 programming assistant focused on repairing proofs.",
             },
             {"role": "user", "content": user_prompt},
-        ],
-        max_tokens=900,
+        ]
     )
     return {
         "code": response.get("code", ""),
@@ -160,7 +156,8 @@ def summarize_llm(problem: str, tactic: str, code: str) -> str:
     {code}
     ```
 
-    Summarize the mathematical conclusion proved above in one concise sentence or value.
+    Summarize the mathematical conclusion in JSON format.
+    Respond ONLY with JSON: {{"answer": "<your concise summary>"}}
     """
     response = _client().chat_json(
         [
@@ -170,7 +167,7 @@ def summarize_llm(problem: str, tactic: str, code: str) -> str:
             },
             {"role": "user", "content": summary_prompt},
         ],
-        max_tokens=200,
+        response_format={"type": "json_object"},
     )
     return response.get("answer") or response.get("summary") or response.get("raw_response", "")
 
@@ -199,8 +196,7 @@ def score_tactic_llm(problem: str, goal_state: str, tactic: str) -> float:
                 "content": "You score Lean tactics on how helpful they are in reaching the goal.",
             },
             {"role": "user", "content": user_prompt},
-        ],
-        max_tokens=150,
+        ]
     )
     try:
         return float(response.get("score", 0.5))
@@ -232,8 +228,7 @@ def evaluate_goal_llm(problem: str, goal_state: str) -> float:
                 "content": "You judge how close a Lean goal is to completion.",
             },
             {"role": "user", "content": prompt},
-        ],
-        max_tokens=120,
+        ]
     )
     try:
         return float(response.get("score", 0.5))

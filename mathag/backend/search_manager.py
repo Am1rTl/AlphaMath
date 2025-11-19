@@ -7,7 +7,10 @@ import math
 import json
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
-from sentence_transformers import SentenceTransformer
+try:
+    from sentence_transformers import SentenceTransformer
+except ImportError:  # graceful fallback
+    SentenceTransformer = None
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 
@@ -71,9 +74,10 @@ class SearchSession:
 
 
 class SearchManager:
-    def __init__(self, lean_root: Path):
+    def __init__(self, lean_root: Path, logger: Optional[Any] = None):
         self.sessions: Dict[str, SearchSession] = {}
         self.lean_root = lean_root
+        self.logger = logger
         self.index_path = BASE_DIR / "backend" / "mathlib_index.json"
         self.mathlib_docs: List[Dict[str, str]] = []
         self.embedding_model: Optional[SentenceTransformer] = None
@@ -89,31 +93,51 @@ class SearchManager:
                     f"{doc.get('name', '')} {doc.get('statement', '')}".strip()
                     for doc in self.mathlib_docs
                 ]
-                if corpus:
-                    self.embedding_model = SentenceTransformer("sentence-transformers/paraphrase-MiniLM-L6-v2")
-                    embeddings = self.embedding_model.encode(corpus, convert_to_numpy=True, normalize_embeddings=True)
+                if corpus and SentenceTransformer:
+                    self.embedding_model = SentenceTransformer(
+                        "sentence-transformers/paraphrase-MiniLM-L6-v2"
+                    )
+                    embeddings = self.embedding_model.encode(
+                        corpus, convert_to_numpy=True, normalize_embeddings=True
+                    )
                     self.embedding_matrix = embeddings
                     print(f"[RAG] Loaded {len(corpus)} mathlib entries.")
+                elif not SentenceTransformer:
+                    print("[RAG] sentence-transformers not installed; skipping semantic index.")
             else:
                 print("[RAG] mathlib_index.json not found.")
         except Exception as exc:
             print(f"[RAG] Initialization error: {exc}")
 
     def _retrieve_hints(self, query: str, top_k: int = 3) -> List[Dict[str, str]]:
-        if not self.embedding_model or self.embedding_matrix is None or not query:
+        if not query:
             return []
-        try:
-            query_vec = self.embedding_model.encode([query], convert_to_numpy=True, normalize_embeddings=True)[0]
-            scores = np.dot(self.embedding_matrix, query_vec)
-            top_indices = np.argsort(scores)[::-1][:top_k]
-            hints = []
-            for idx in top_indices:
-                if scores[idx] > 0.2:
-                    hints.append(self.mathlib_docs[idx])
-            return hints
-        except Exception as exc:
-            print(f"[RAG] Retrieval error: {exc}")
-            return []
+        if self.embedding_model and self.embedding_matrix is not None:
+            try:
+                query_vec = self.embedding_model.encode(
+                    [query], convert_to_numpy=True, normalize_embeddings=True
+                )[0]
+                scores = np.dot(self.embedding_matrix, query_vec)
+                top_indices = np.argsort(scores)[::-1][:top_k]
+                hints = []
+                for idx in top_indices:
+                    if scores[idx] > 0.2:
+                        hints.append(self.mathlib_docs[idx])
+                return hints
+            except Exception as exc:
+                print(f"[RAG] Retrieval error: {exc}")
+                return []
+        elif self.mathlib_docs:
+            # fallback simple keyword search
+            tokens = query.lower().split()
+            scored = []
+            for doc in self.mathlib_docs:
+                text = f"{doc.get('name', '')} {doc.get('statement', '')}".lower()
+                score = sum(1 for tok in tokens if tok in text)
+                scored.append((score, doc))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            return [doc for score, doc in scored[:top_k] if score > 0]
+        return []
 
     def create_session(self, problem: str, beam_width: int = 3) -> SearchSession:
         session_id = uuid.uuid4().hex
@@ -136,6 +160,8 @@ class SearchManager:
         session.nodes[root.id] = root
         session.root_id = root.id
         session.logs.append(_log_entry(f"Session {session_id} started.", "system"))
+        if self.logger:
+            self.logger.info("[%s] Session created: %s", session_id, problem[:80])
         self.sessions[session_id] = session
 
         worker = threading.Thread(target=self._search_loop, args=(session,), daemon=True)
@@ -187,10 +213,14 @@ class SearchManager:
 
     def _expand_strategies(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry("Phase 1: Generating strategies...", "system"))
+        if self.logger:
+            self.logger.info("[%s] Generating strategies", session.id)
         try:
             strategies = generate_strategies_llm(session.problem)
         except Exception as exc:
             session.logs.append(_log_entry(f"Strategy generation failed: {exc}", "error"))
+            if self.logger:
+                self.logger.error("[%s] Strategy generation failed: %s", session.id, exc)
             node.status = "failed"
             return
 
@@ -236,6 +266,8 @@ class SearchManager:
         except Exception as exc:
             session.logs.append(_log_entry(f"Refinement failed: {exc}", "error"))
             node.status = "failed"
+            if self.logger:
+                self.logger.error("[%s] Refinement failed: %s", session.id, exc)
             return
 
         if not refinements:
@@ -260,6 +292,8 @@ class SearchManager:
 
     def _formalize_and_verify(self, session: SearchSession, node: SearchNode) -> bool:
         session.logs.append(_log_entry(f"Formalizing tactic: {node.name}", "info"))
+        if self.logger:
+            self.logger.info("[%s] Formalizing %s", session.id, node.name)
         parent = session.nodes.get(node.parent_id) if node.parent_id else None
         context = "\n\n".join(
             filter(
@@ -417,5 +451,6 @@ class SearchManager:
             "status": node.status,
             "probability": node.probability,
             "goalState": node.goal_state,
+            "leanCode": node.lean_code,
             "children": [self._build_tree(session, child_id) for child_id in node.children],
         }

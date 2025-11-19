@@ -44,14 +44,18 @@ class OpenRouterClient:
         return str(content or "")
 
     def chat(self, messages: List[Dict[str, str]], **kwargs: Any) -> str:
-        response = self.client.chat.completions.create(
-            model=kwargs.pop("model", self.model),
-            messages=messages,
-            max_tokens=kwargs.pop("max_tokens", 64000),
-            extra_headers=kwargs.pop("extra_headers", self._default_headers),
-            extra_body=kwargs.pop("extra_body", {}),
-            **kwargs,
-        )
+        request_kwargs: Dict[str, Any] = {
+            "model": kwargs.pop("model", self.model),
+            "messages": messages,
+            "extra_headers": kwargs.pop("extra_headers", self._default_headers),
+            "extra_body": kwargs.pop("extra_body", {}),
+        }
+        max_tokens = kwargs.pop("max_tokens", None)
+        if max_tokens is not None:
+            request_kwargs["max_tokens"] = max_tokens
+        request_kwargs.update(kwargs)
+
+        response = self.client.chat.completions.create(**request_kwargs)
 
         if not response.choices:
             raise OpenRouterError("OpenRouter response contained no choices")
