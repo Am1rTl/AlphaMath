@@ -8,6 +8,40 @@ def _client() -> OpenRouterClient:
     return OpenRouterClient()
 
 
+def generate_next_tactic(goal_state: str, history: str) -> List[str]:
+    user_prompt = f"""
+    We are proving a theorem in Lean 4.
+    Previous code:
+    {history}
+
+    Current Goal State:
+    {goal_state}
+
+    Generate 3 options for the NEXT tactic (only one line of code) that will advance the proof.
+    Do not try to close the entire proof immediately if it is difficult.
+    Examples of tactics: "intro h", "apply Nat.add_comm", "induction n with d hd".
+    Respond ONLY with valid JSON using the schema:
+    {{
+      "tactics": [
+        "tactic 1",
+        "tactic 2",
+        "tactic 3"
+      ]
+    }}
+    """
+
+    response = _client().chat_json(
+        [
+            {
+                "role": "system",
+                "content": "You are a Lean 4 tactic generator. You output only valid JSON.",
+            },
+            {"role": "user", "content": user_prompt},
+        ]
+    )
+    return response.get("tactics") or []
+
+
 def generate_strategies_llm(problem: str) -> List[Dict[str, Any]]:
     system_prompt = (
         "You are AlphaProof, an automated theorem proving planner that works with formal Lean proofs."

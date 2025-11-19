@@ -19,6 +19,7 @@ from llm_prompts import (
     formalize_llm,
     generate_refinements_llm,
     generate_strategies_llm,
+    generate_next_tactic,
     score_tactic_llm,
     evaluate_goal_llm,
     repair_llm,
@@ -189,220 +190,120 @@ class SearchManager:
                 node = self._select_node(session)
                 if not node:
                     break
-                if node.status in {"verified", "failed"}:
+                
+                if node.status == "verified":
+                    # Already solved, maybe look for better proof or just stop?
+                    # For now, if we found a solution, we might want to stop or keep searching.
+                    # The user said "If verified -> Victory".
+                    session.status = "completed"
+                    session.final_answer = node.lean_code
+                    session.logs.append(_log_entry("Proof successfully constructed!", "success"))
+                    break
+                
+                if node.status == "failed":
+                    # Should not happen often with UCT unless all children failed
                     continue
-                if node.depth == 0:
-                    self._expand_strategies(session, node)
-                    self._backpropagate(session, node.id, 0.0)
-                elif node.depth == 1:
-                    self._expand_refinements(session, node)
-                    self._backpropagate(session, node.id, 0.0)
-                else:
-                    value, solved = self._formalize_and_verify(session, node)
-                    self._backpropagate(session, node.id, value)
-                    if solved:
-                        break
+
+                if node.status == "pending":
+                    self._expand_node(session, node)
+                    # Backpropagate initial value (e.g. heuristic score of best child or average)
+                    # For simplicity, let's backpropagate the max probability of children
+                    if node.children:
+                        best_child_val = max([session.nodes[c].probability for c in node.children], default=0.0)
+                        self._backpropagate(session, node.id, best_child_val)
+                    else:
+                        self._backpropagate(session, node.id, 0.0)
+
         except Exception as exc:
             session.logs.append(_log_entry(f"Fatal error: {exc}", "error"))
             session.status = "failed"
+            if self.logger:
+                self.logger.exception("Fatal error in search loop")
         finally:
             if session.status == "running":
                 session.status = "failed" if not session.final_answer else "completed"
             if session.lean:
                 session.lean.shutdown()
 
-    def _expand_strategies(self, session: SearchSession, node: SearchNode) -> None:
-        session.logs.append(_log_entry("Phase 1: Generating strategies...", "system"))
-        if self.logger:
-            self.logger.info("[%s] Generating strategies", session.id)
+    def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
+        session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))
+        
+        # 1. Get current goal state (if root, it's the problem)
+        current_goal = node.goal_state
+        if not current_goal and node.depth == 0:
+             # Initial state: we need to get the goal from Lean for the problem statement?
+             # Or just assume the problem statement IS the goal description?
+             # Usually we need to 'start' the proof to get the goal.
+             # Let's assume for root, we might need to just use the problem text or 
+             # if we have a 'header' code.
+             # For now, let's use the node details as the goal description if goal_state is empty.
+             current_goal = node.details
+
+        # 2. Generate tactics
+        history = node.lean_code
         try:
-            strategies = generate_strategies_llm(session.problem)
+            tactics = generate_next_tactic(current_goal, history)
         except Exception as exc:
-            session.logs.append(_log_entry(f"Strategy generation failed: {exc}", "error"))
-            if self.logger:
-                self.logger.error("[%s] Strategy generation failed: %s", session.id, exc)
+            session.logs.append(_log_entry(f"Tactic generation failed: {exc}", "error"))
             node.status = "failed"
             return
 
-        if not strategies:
+        if not tactics:
             node.status = "failed"
-            session.logs.append(_log_entry("No strategies returned.", "error"))
             return
 
-        sorted_strats = sorted(
-            strategies, key=lambda s: float(s.get("probability", 0)), reverse=True
-        )
-        for strat in sorted_strats[: session.beam_width]:
-            child = SearchNode(
-                id=_node_id(),
-                parent_id=node.id,
-                depth=1,
-                name=strat.get("strategyName") or strat.get("name") or "Strategy",
-                details=strat.get("description", ""),
-                status="pending",
-                probability=float(strat.get("probability", 0)),
-            )
-            session.nodes[child.id] = child
-            node.children.append(child.id)
-        node.status = "partial"
+        # 3. Verify each tactic
+        valid_children = 0
+        for tactic in tactics:
+            # Clean up tactic
+            tactic = tactic.strip()
+            if not tactic:
+                continue
+            
+            new_code = f"{history}\n{tactic}".strip()
+            success, msg, new_goal_state = session.lean.verify(new_code)
+            
+            if success:
+                # Create child node
+                child_status = "verified" if not new_goal_state.strip() else "pending"
+                
+                # Score the tactic/state
+                # We can use score_tactic_llm or evaluate_goal_llm
+                # Let's use evaluate_goal_llm for the new state
+                score = 0.5
+                if child_status == "verified":
+                    score = 1.0
+                else:
+                    score = evaluate_goal_llm(session.problem, new_goal_state)
 
-    def _expand_refinements(self, session: SearchSession, node: SearchNode) -> None:
-        session.logs.append(_log_entry(f"Expanding strategy: {node.name}", "info"))
-        context = node.details
-        hints = self._retrieve_hints(f"{session.problem} {node.details}")
-        if hints:
-            session.logs.append(
-                _log_entry(
-                    f"RAG hints: {', '.join(h['name'] for h in hints if h.get('name'))}", "system"
+                child = SearchNode(
+                    id=_node_id(),
+                    parent_id=node.id,
+                    depth=node.depth + 1,
+                    name=tactic[:20] + "...",
+                    details=tactic,
+                    status=child_status,
+                    probability=score,
+                    lean_code=new_code,
+                    goal_state=new_goal_state,
+                    value=score # Initial value
                 )
-            )
-        try:
-            refinements = generate_refinements_llm(
-                session.problem,
-                node.details,
-                context=context,
-                hints=hints,
-            )
-        except Exception as exc:
-            session.logs.append(_log_entry(f"Refinement failed: {exc}", "error"))
-            node.status = "failed"
-            if self.logger:
-                self.logger.error("[%s] Refinement failed: %s", session.id, exc)
-            return
-
-        if not refinements:
-            node.status = "failed"
-            session.logs.append(_log_entry("No refinements returned.", "error"))
-            return
-
-        sorted_refs = sorted(refinements, key=lambda r: float(r.get("probability", 0)), reverse=True)
-        for ref in sorted_refs[: session.beam_width]:
-            child = SearchNode(
-                id=_node_id(),
-                parent_id=node.id,
-                depth=node.depth + 1,
-                name=ref.get("name") or ref.get("stepName") or "Sub-goal",
-                details=ref.get("details", ""),
-                status="pending",
-                probability=float(ref.get("probability", 0)),
-            )
-            session.nodes[child.id] = child
-            node.children.append(child.id)
-        node.status = "partial"
-
-    def _formalize_and_verify(self, session: SearchSession, node: SearchNode) -> bool:
-        session.logs.append(_log_entry(f"Formalizing tactic: {node.name}", "info"))
-        if self.logger:
-            self.logger.info("[%s] Formalizing %s", session.id, node.name)
-        parent = session.nodes.get(node.parent_id) if node.parent_id else None
-        context = "\n\n".join(
-            filter(
-                None,
-                [
-                    parent.details if parent else "",
-                    parent.goal_state if parent else "",
-                    parent.lean_code if parent else "",
-                    node.details,
-                ],
-            )
-        )
-        try:
-            formal = formalize_llm(session.problem, node.details or node.name, context=context)
-        except Exception as exc:
-            session.logs.append(_log_entry(f"Formalization failed: {exc}", "error"))
-            node.status = "failed"
-            return False
-
-        lean_code = (formal.get("code") or "").strip()
-        if not lean_code or "sorry" in lean_code.lower():
-            node.status = "failed"
-            session.logs.append(_log_entry(f"Formalization invalid for {node.name}.", "error"))
-            return 0.0, False
-
-        accumulated_code = "\n\n".join(filter(None, [parent.lean_code if parent else "", lean_code]))
-        critic_score = score_tactic_llm(
-            session.problem,
-            parent.goal_state if parent else node.goal_state,
-            lean_code or node.details or node.name,
-        )
-        node.probability = critic_score
-
-        verification = self._verify_with_repairs(
-            session, node, accumulated_code, lean_code, parent.goal_state if parent else ""
-        )
-
-        if verification:
-            node.status = "verified"
-            node.lean_code = accumulated_code
-            node.goal_state = verification["goal_state"]
-            session.final_answer = verification["final_answer"]
-            session.logs.append(_log_entry("Proof successfully constructed!", "success"))
-            session.status = "completed"
-            node.state_value = 1.0
-            combined = 0.3 * critic_score + 0.7 * node.state_value
-            return combined, True
+                session.nodes[child.id] = child
+                node.children.append(child.id)
+                valid_children += 1
+                
+                if child_status == "verified":
+                    session.logs.append(_log_entry(f"Verified step: {tactic}", "success"))
+            else:
+                # Tactic failed to apply
+                pass
+        
+        if valid_children > 0:
+            node.status = "expanded"
         else:
             node.status = "failed"
-            node.state_value = evaluate_goal_llm(session.problem, node.goal_state)
-            combined = 0.3 * critic_score + 0.7 * node.state_value
-            return combined, False
 
-    def _verify_with_repairs(
-        self,
-        session: SearchSession,
-        node: SearchNode,
-        accumulated_code: str,
-        new_snippet: str,
-        goal_state: str,
-    ) -> Optional[Dict[str, str]]:
-        lean = session.lean
-        if not lean:
-            session.logs.append(_log_entry("Lean server unavailable.", "error"))
-            return None
 
-        snippet = accumulated_code
-        success, diagnostics, goal = lean.verify(snippet)
-        node.goal_state = goal or goal_state
-        if success:
-            final_answer = summarize_llm(session.problem, node.details or node.name, snippet)
-            return {"goal_state": node.goal_state, "final_answer": final_answer.strip()}
-
-        session.logs.append(_log_entry(f"Lean error for {node.name}: {diagnostics}", "error"))
-        repair_attempt = 0
-        lean_context = node.details or node.name
-
-        while repair_attempt < MAX_REPAIR_ATTEMPTS and not session.stop_event.is_set():
-            repair_attempt += 1
-            session.logs.append(
-                _log_entry(f"Repair attempt {repair_attempt} for {node.name}", "system")
-            )
-            try:
-                repaired = repair_llm(
-                    session.problem,
-                    node.details or node.name,
-                    new_snippet,
-                    diagnostics,
-                    context=lean_context,
-                    goal_state=node.goal_state,
-                )
-            except Exception as exc:
-                session.logs.append(_log_entry(f"Repair request failed: {exc}", "error"))
-                return None
-            new_code = (repaired.get("code") or "").strip()
-            if not new_code or "sorry" in new_code.lower():
-                session.logs.append(_log_entry("Repair produced invalid code.", "error"))
-                return None
-            snippet = "\n\n".join(
-                filter(None, [accumulated_code.replace(new_snippet, "").strip(), new_code])
-            )
-            new_snippet = new_code
-            success, diagnostics, goal = lean.verify(snippet)
-            node.goal_state = goal or node.goal_state
-            if success:
-                final_answer = summarize_llm(session.problem, node.details or node.name, snippet)
-                return {"goal_state": node.goal_state, "final_answer": final_answer.strip()}
-            session.logs.append(_log_entry(f"Lean error persists: {diagnostics}", "error"))
-        return None
 
     def _select_node(self, session: SearchSession) -> Optional[SearchNode]:
         root = session.nodes.get(session.root_id)
