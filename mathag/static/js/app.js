@@ -6,7 +6,6 @@ const NodeStatus = {
   PARTIAL: "PARTIAL",
 };
 
-const BEAM_WIDTH = 3;
 const API_BASE_URL = "/api";
 const INITIAL_PROBLEM = "Prove that for all integers n, if n^2 is even then n is even.";
 
@@ -19,14 +18,14 @@ const elements = {
   nodeTitle: document.getElementById("node-title"),
   nodeStatus: document.getElementById("node-status"),
   nodeDetails: document.getElementById("node-details"),
-  logs: document.getElementById("logs"),
+  logsContainer: document.getElementById("logs"),
   treeWrapper: document.getElementById("tree-wrapper"),
   treeCanvas: d3.select("#tree-canvas"),
   finalAnswer: document.getElementById("final-answer"),
 };
 
 elements.problemInput.value = INITIAL_PROBLEM;
-elements.beamIndicator.textContent = `BEAM_WIDTH: ${BEAM_WIDTH}`;
+elements.beamIndicator.textContent = "BEAM WIDTH: backend controlled";
 
 let logs = [];
 let treeData = {
@@ -37,30 +36,14 @@ let treeData = {
   children: [],
 };
 let selectedNodeId = "root";
-let solverState = {
-  problem: INITIAL_PROBLEM,
-  isSolving: false,
-  currentPhase: "idle",
-};
-let solutionFound = false;
 let solutionPathIds = new Set();
-const activeControllers = new Set();
-const isAbortError = (error) => error && error.name === "AbortError";
+let currentSessionId = null;
+let pollHandle = null;
 const defaultFinalAnswer = "Awaiting solution...";
 
-const addLog = (message, type = "info") => {
-  logs.push({
-    id: `${Date.now()}-${Math.random()}`,
-    timestamp: new Date().toLocaleTimeString(),
-    message,
-    type,
-  });
-  renderLogs();
-};
-
 const renderLogs = () => {
-  if (!elements.logs) return;
-  elements.logs.innerHTML = logs
+  if (!elements.logsContainer) return;
+  elements.logsContainer.innerHTML = logs
     .slice()
     .reverse()
     .map(
@@ -74,11 +57,12 @@ const renderLogs = () => {
     .join("");
 };
 
-const updateIndicators = () => {
-  elements.statusIndicator.textContent = `STATUS: ${solverState.isSolving ? "SOLVING" : "READY"}`;
-  elements.phaseIndicator.textContent = `PHASE: ${solverState.currentPhase}`;
-  elements.solveButton.textContent = solverState.isSolving ? "Solving..." : "PROVE";
-  elements.solveButton.disabled = solverState.isSolving;
+const updateIndicators = (status = "idle") => {
+  const isSolving = status === "running";
+  elements.statusIndicator.textContent = `STATUS: ${status.toUpperCase()}`;
+  elements.phaseIndicator.textContent = `PHASE: ${status}`;
+  elements.solveButton.textContent = isSolving ? "Solving..." : "PROVE";
+  elements.solveButton.disabled = isSolving;
 };
 
 const setFinalAnswer = (text) => {
@@ -88,86 +72,6 @@ const setFinalAnswer = (text) => {
 };
 
 setFinalAnswer(defaultFinalAnswer);
-
-const abortActiveRequests = () => {
-  activeControllers.forEach((controller) => controller.abort());
-  activeControllers.clear();
-};
-
-const getProbability = (node) => {
-  if (!node) return 0;
-  const value = node.probability;
-  return typeof value === "number" && !Number.isNaN(value) ? value : 0;
-};
-
-const clampByProbability = (nodes, limit = BEAM_WIDTH) =>
-  nodes
-    .slice()
-    .sort((a, b) => getProbability(b) - getProbability(a))
-    .slice(0, limit);
-
-const clampTasks = (tasks, limit = BEAM_WIDTH) =>
-  tasks
-    .slice()
-    .sort((a, b) => getProbability(b.refinement) - getProbability(a.refinement))
-    .slice(0, limit);
-
-const findNode = (node, id) => {
-  if (!node) return null;
-  if (node.id === id) return node;
-  if (!node.children) return null;
-  for (const child of node.children) {
-    const found = findNode(child, id);
-    if (found) return found;
-  }
-  return null;
-};
-
-const mutateNode = (id, updater) => {
-  const recurse = (node) => {
-    if (node.id === id) {
-      updater(node);
-      return true;
-    }
-    if (!node.children) return false;
-    return node.children.some(recurse);
-  };
-  recurse(treeData);
-};
-
-const appendChildren = (parentId, children) => {
-  mutateNode(parentId, (node) => {
-    const updated = [...(node.children || []), ...children];
-    node.children = clampByProbability(updated);
-  });
-  refreshTree();
-};
-
-const markSolutionPath = (targetId) => {
-  const path = [];
-  const traverse = (node) => {
-    if (node.id === targetId) {
-      path.push(node.id);
-      return true;
-    }
-    if (!node.children) return false;
-    for (const child of node.children) {
-      if (traverse(child)) {
-        path.push(node.id);
-        return true;
-      }
-    }
-    return false;
-  };
-  if (traverse(treeData)) {
-    solutionPathIds = new Set(path);
-  }
-};
-
-const refreshTree = () => {
-  renderTree();
-  updateNodeDetails();
-};
 
 const updateNodeDetails = () => {
   const node = findNode(treeData, selectedNodeId) || treeData;
@@ -301,207 +205,133 @@ const renderTree = () => {
 
 const truncate = (value = "", max = 18) => (value.length > max ? `${value.slice(0, max)}...` : value);
 
-const apiPost = async (path, payload) => {
-  const controller = new AbortController();
-  activeControllers.add(controller);
-  try {
-    const response = await fetch(`${API_BASE_URL}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(text || `Request failed with status ${response.status}`);
+const findNode = (node, id) => {
+  if (!node) return null;
+  if (node.id === id) return node;
+  if (!node.children) return null;
+  for (const child of node.children) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+};
+
+const normalizeNode = (node) => {
+  if (!node) return null;
+  const upperStatus = (node.status || "pending").toUpperCase();
+  const mappedStatus = NodeStatus[upperStatus] || NodeStatus.PENDING;
+  return {
+    id: node.id,
+    name: node.name,
+    status: mappedStatus,
+    details: node.details,
+    probability: node.probability || 0,
+    goalState: node.goalState || "",
+    children: (node.children || []).map((child) => normalizeNode(child)).filter(Boolean),
+  };
+};
+
+const computeSolutionPath = () => {
+  let targetId = null;
+  const traverse = (node) => {
+    if (!node) return false;
+    if (node.status === NodeStatus.VERIFIED && (!node.children || node.children.length === 0)) {
+      targetId = node.id;
+      return true;
     }
-    return response.json();
-  } finally {
-    activeControllers.delete(controller);
+    if (node.children) {
+      return node.children.some(traverse);
+    }
+    return false;
+  };
+  solutionPathIds = new Set();
+  if (traverse(treeData) && targetId) {
+    const path = [];
+    const dfs = (node) => {
+      if (node.id === targetId) {
+        path.push(node.id);
+        return true;
+      }
+      if (node.children && node.children.some(dfs)) {
+        path.push(node.id);
+        return true;
+      }
+      return false;
+    };
+    dfs(treeData);
+    solutionPathIds = new Set(path);
   }
 };
 
-const setSolverPhase = (phase) => {
-  solverState.currentPhase = phase;
-  updateIndicators();
+const fetchJson = async (path, options = {}) => {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(text || `Request failed with status ${response.status}`);
+  }
+  return response.json();
 };
 
-const resetState = (problem) => {
-  abortActiveRequests();
-  treeData = {
-    id: "root",
-    name: "Problem Statement",
-    status: NodeStatus.SEARCHING,
-    details: problem,
-    children: [],
-  };
-  logs = [];
-  selectedNodeId = "root";
-  solutionFound = false;
-  solutionPathIds = new Set();
-  setFinalAnswer("Searching for a solution...");
-  renderLogs();
-  refreshTree();
+const pollSession = async () => {
+  if (!currentSessionId) return;
+  try {
+    const data = await fetchJson(`/session/${currentSessionId}`);
+    treeData = normalizeNode(data.tree) || treeData;
+    logs = data.logs || [];
+    computeSolutionPath();
+    setFinalAnswer(data.finalAnswer || defaultFinalAnswer);
+    renderLogs();
+    refreshTree();
+    updateIndicators(data.status || "idle");
+    if (["completed", "failed", "stopped"].includes((data.status || "").toLowerCase())) {
+      clearInterval(pollHandle);
+      pollHandle = null;
+      currentSessionId = null;
+      elements.solveButton.disabled = false;
+      elements.solveButton.textContent = "PROVE";
+    }
+  } catch (error) {
+    console.error("Polling error", error);
+  }
 };
 
 const startSolver = async () => {
-  if (solverState.isSolving) return;
+  if (currentSessionId) return;
   const problem = elements.problemInput.value.trim();
   if (!problem) {
     alert("Введите математическую задачу");
     return;
   }
 
-  solverState.isSolving = true;
-  solverState.problem = problem;
-  setSolverPhase("parsing");
-  updateIndicators();
-  resetState(problem);
-  addLog(`Initializing AlphaProof Solver (Beam Width: ${BEAM_WIDTH})...`, "system");
-  addLog(`Problem: ${problem}`, "info");
-
   try {
-    setSolverPhase("generating_candidates");
-    addLog("Phase 1: Generating strategies (Policy Network)...", "system");
-    const strategyPayload = await apiPost("/strategies", { problem });
-    const strategies = strategyPayload.strategies || [];
-    if (!strategies.length) {
-      throw new Error("Strategy generation returned no candidates");
-    }
-
-    const sorted = strategies.slice().sort((a, b) => getProbability(b) - getProbability(a));
-    const topStrategies = clampByProbability(sorted);
-    treeData.status = NodeStatus.PARTIAL;
-    treeData.children = topStrategies;
+    const response = await fetchJson("/session", {
+      method: "POST",
+      body: JSON.stringify({ problem }),
+    });
+    currentSessionId = response.sessionId;
+    logs = [];
+    treeData = {
+      id: "root",
+      name: "Problem Statement",
+      status: NodeStatus.SEARCHING,
+      details: problem,
+      children: [],
+    };
+    selectedNodeId = "root";
+    solutionPathIds = new Set();
+    setFinalAnswer("Searching for a solution...");
+    renderLogs();
     refreshTree();
-    const prunedCount = Math.max(0, strategies.length - topStrategies.length);
-    addLog(
-      `Generated ${strategies.length} strategies. Expanding top ${topStrategies.length}${
-        prunedCount ? ` (pruned ${prunedCount})` : ""
-      }...`,
-      "success"
-    );
-
-    setSolverPhase("generating_candidates");
-    addLog("Phase 2: Parallel Refinement of Top Strategies...", "system");
-    const expansionResults = await Promise.all(
-      topStrategies.map(async (strategy) => {
-        if (solutionFound) return null;
-        try {
-          addLog(`[Parallel] Refining strategy: ${strategy.name}`, "info");
-          mutateNode(strategy.id, (node) => (node.status = NodeStatus.SEARCHING));
-          refreshTree();
-          const refinementPayload = await apiPost("/refinements", {
-            problem,
-            strategy: strategy.details || strategy.name,
-          });
-          if (solutionFound) return null;
-          const refinements = clampByProbability(refinementPayload?.refinements || []);
-          if (refinements.length) {
-            appendChildren(strategy.id, refinements);
-          }
-          return { strategy, refinements };
-        } catch (error) {
-          if (isAbortError(error)) {
-            return null;
-          }
-          throw error;
-        }
-      })
-    );
-
-    const validExpansions = expansionResults.filter((item) => item && item.refinements?.length);
-    const verificationCandidates = validExpansions.flatMap(({ strategy, refinements }) =>
-      refinements.map((refinement) => ({ strategy, refinement }))
-    );
-    const verificationTasks = clampTasks(verificationCandidates);
-    const totalRefinements = verificationTasks.length;
-    setSolverPhase("verifying");
-    addLog(`Phase 3: Parallel Verification of top ${totalRefinements} tactics...`, "system");
-
-    await Promise.all(
-      verificationTasks.map(async ({ strategy, refinement }) => {
-        if (solutionFound) return;
-        try {
-          addLog(`[Parallel] Formalizing: ${refinement.name}`, "info");
-          mutateNode(refinement.id, (node) => (node.status = NodeStatus.SEARCHING));
-          refreshTree();
-          const formal = await apiPost("/formalize", {
-            problem,
-            tactic: refinement.details || refinement.name,
-          });
-          if (solutionFound) return;
-        const leanCode = (formal?.code || "-- no code generated --").trim() || "-- no code generated --";
-        mutateNode(refinement.id, (node) => {
-          node.details = [node.details, leanCode].filter(Boolean).join("\n\n");
-        });
-        refreshTree();
-
-        const lowerCode = leanCode.toLowerCase();
-        if (lowerCode.includes("sorry")) {
-          addLog(`[Fail] Formalization for ${refinement.name} still contains 'sorry'.`, "error");
-          mutateNode(refinement.id, (node) => (node.status = NodeStatus.FAILED));
-          refreshTree();
-          return;
-        }
-
-        const verification = await apiPost("/verify", { code: leanCode });
-        if (!verification) return;
-        if (solutionFound) return;
-
-          if (verification.valid) {
-            addLog(`[SUCCESS] Tactic VERIFIED: ${refinement.name}`, "success");
-            mutateNode(refinement.id, (node) => (node.status = NodeStatus.VERIFIED));
-            mutateNode(strategy.id, (node) => (node.status = NodeStatus.VERIFIED));
-            treeData.status = NodeStatus.VERIFIED;
-            selectedNodeId = refinement.id;
-            solutionFound = true;
-            markSolutionPath(refinement.id);
-            abortActiveRequests();
-            setFinalAnswer(verification.finalAnswer || verification.message || leanCode);
-            refreshTree();
-          } else {
-            addLog(`[Fail] Verification failed: ${refinement.name}`, "error");
-            mutateNode(refinement.id, (node) => (node.status = NodeStatus.FAILED));
-            refreshTree();
-          }
-        } catch (error) {
-          if (isAbortError(error)) {
-            return;
-          }
-          throw error;
-        }
-      })
-    );
-
-    if (solutionFound) {
-      addLog("Proof successfully constructed!", "success");
-      topStrategies.forEach((strategy) => {
-        const node = findNode(treeData, strategy.id);
-        if (node && node.status !== NodeStatus.VERIFIED) {
-          node.status = NodeStatus.FAILED;
-        }
-      });
-      refreshTree();
-    } else {
-      addLog("Beam search exhausted. No full proof found.", "error");
-      treeData.status = NodeStatus.FAILED;
-      setFinalAnswer("Beam search exhausted. No full proof found.");
-      refreshTree();
-    }
+    updateIndicators("running");
+    elements.solveButton.disabled = true;
+    elements.solveButton.textContent = "Solving...";
+    if (pollHandle) clearInterval(pollHandle);
+    pollHandle = setInterval(pollSession, 2000);
   } catch (error) {
-    if (isAbortError(error)) {
-      addLog("Cancelled remaining API requests after solution was found.", "system");
-    } else {
-      addLog(`Fatal error: ${error.message}`, "error");
-      treeData.status = NodeStatus.FAILED;
-      setFinalAnswer(error.message || "Unexpected error");
-      refreshTree();
-    }
-  } finally {
-    solverState.isSolving = false;
-    setSolverPhase("idle");
-    updateIndicators();
+    alert(`Failed to start session: ${error.message}`);
   }
 };
 

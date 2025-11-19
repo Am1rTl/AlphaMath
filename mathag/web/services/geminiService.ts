@@ -26,36 +26,70 @@ export const generateStrategies = async (problem: string): Promise<ProofNode[]> 
 
 export const generateRefinements = async (
   problem: string,
-  strategy: string
+  strategy: string,
+  context = ""
 ): Promise<ProofNode[]> => {
   const data = await jsonFetch<{ refinements: ProofNode[] }>("/refinements", {
     problem,
     strategy,
+    context,
   });
   return data.refinements || [];
 };
 
 export const formalizeStrategy = async (
   problem: string,
-  strategyDetail: string
+  strategyDetail: string,
+  context = ""
 ): Promise<string> => {
   const data = await jsonFetch<{ code: string }>("/formalize", {
     problem,
     tactic: strategyDetail,
+    context,
   });
   return data.code || "-- no code generated --";
 };
 
 export const verifyProofStep = async (
+  problem: string,
+  tactic: string,
   formalCode: string
-): Promise<{ valid: boolean; message: string }> => {
-  const data = await jsonFetch<{ valid: boolean; message: string }>("/verify", {
+): Promise<{ valid: boolean; message: string; finalAnswer: string; goalState: string }> => {
+  const data = await jsonFetch<{
+    valid: boolean;
+    message: string;
+    finalAnswer: string;
+    goalState: string;
+  }>("/verify", {
     code: formalCode,
+    problem,
+    tactic,
   });
   return {
     valid: data.valid,
     message: data.message || "",
+    finalAnswer: data.finalAnswer || "",
+    goalState: data.goalState || "",
   };
+};
+
+export const repairFormalization = async (
+  problem: string,
+  tactic: string,
+  code: string,
+  error: string,
+  context = "",
+  goalState = ""
+): Promise<string> => {
+  const data = await jsonFetch<{ code: string }>("/repair", {
+    problem,
+    tactic,
+    code,
+    error,
+    context,
+    goalState,
+  });
+  return data.code || "";
 };
 
 export const ensureApiConfigured = async (): Promise<boolean> => {

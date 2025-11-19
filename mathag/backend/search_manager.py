@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from lean_repl import LeanRepl
+from lean_server import LeanServerProcess
 from llm_prompts import (
     formalize_llm,
     generate_refinements_llm,
@@ -55,7 +55,7 @@ class SearchSession:
     root_id: str = ""
     final_answer: str = ""
     queue: List[Tuple[float, str]] = field(default_factory=list)
-    lean: Optional[LeanRepl] = None
+    lean: Optional[LeanServerProcess] = None
     beam_width: int = 3
     stop_event: threading.Event = field(default_factory=threading.Event)
     thread: Optional[threading.Thread] = None
@@ -74,7 +74,7 @@ class SearchManager:
             status="running",
             beam_width=beam_width,
         )
-        session.lean = LeanRepl(self.lean_root)
+        session.lean = LeanServerProcess(self.lean_root)
         root = SearchNode(
             id=_node_id(),
             parent_id=None,
@@ -105,6 +105,8 @@ class SearchManager:
         session.stop_event.set()
         session.status = "stopped"
         session.logs.append(_log_entry("Session stopped by user.", "system"))
+        if session.lean:
+            session.lean.shutdown()
         return True
 
     def _search_loop(self, session: SearchSession) -> None:
@@ -128,6 +130,8 @@ class SearchManager:
         finally:
             if session.status == "running":
                 session.status = "failed" if not session.final_answer else "completed"
+            if session.lean:
+                session.lean.shutdown()
 
     def _expand_strategies(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry("Phase 1: Generating strategies...", "system"))
@@ -246,11 +250,11 @@ class SearchManager:
     ) -> Optional[Dict[str, str]]:
         lean = session.lean
         if not lean:
-            session.logs.append(_log_entry("Lean REPL unavailable.", "error"))
+            session.logs.append(_log_entry("Lean server unavailable.", "error"))
             return None
 
         snippet = accumulated_code
-        success, diagnostics, goal = lean.run(snippet)
+        success, diagnostics, goal = lean.verify(snippet)
         node.goal_state = goal or goal_state
         if success:
             final_answer = summarize_llm(session.problem, node.details or node.name, snippet)
@@ -285,7 +289,7 @@ class SearchManager:
                 filter(None, [accumulated_code.replace(new_snippet, "").strip(), new_code])
             )
             new_snippet = new_code
-            success, diagnostics, goal = lean.run(snippet)
+            success, diagnostics, goal = lean.verify(snippet)
             node.goal_state = goal or node.goal_state
             if success:
                 final_answer = summarize_llm(session.problem, node.details or node.name, snippet)
