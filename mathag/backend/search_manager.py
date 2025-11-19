@@ -1,0 +1,316 @@
+import heapq
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from lean_repl import LeanRepl
+from llm_prompts import (
+    formalize_llm,
+    generate_refinements_llm,
+    generate_strategies_llm,
+    repair_llm,
+    summarize_llm,
+)
+
+MAX_REPAIR_ATTEMPTS = 2
+
+
+def _node_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _log_entry(message: str, entry_type: str = "info") -> Dict[str, str]:
+    return {
+        "id": uuid.uuid4().hex,
+        "timestamp": time.strftime("%H:%M:%S"),
+        "message": message,
+        "type": entry_type,
+    }
+
+
+@dataclass
+class SearchNode:
+    id: str
+    parent_id: Optional[str]
+    depth: int
+    name: str
+    details: str
+    status: str
+    probability: float
+    children: List[str] = field(default_factory=list)
+    lean_code: str = ""
+    goal_state: str = ""
+
+
+@dataclass
+class SearchSession:
+    id: str
+    problem: str
+    status: str
+    logs: List[Dict[str, str]] = field(default_factory=list)
+    nodes: Dict[str, SearchNode] = field(default_factory=dict)
+    root_id: str = ""
+    final_answer: str = ""
+    queue: List[Tuple[float, str]] = field(default_factory=list)
+    lean: Optional[LeanRepl] = None
+    beam_width: int = 3
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    thread: Optional[threading.Thread] = None
+
+
+class SearchManager:
+    def __init__(self, lean_root: Path):
+        self.sessions: Dict[str, SearchSession] = {}
+        self.lean_root = lean_root
+
+    def create_session(self, problem: str, beam_width: int = 3) -> SearchSession:
+        session_id = uuid.uuid4().hex
+        session = SearchSession(
+            id=session_id,
+            problem=problem,
+            status="running",
+            beam_width=beam_width,
+        )
+        session.lean = LeanRepl(self.lean_root)
+        root = SearchNode(
+            id=_node_id(),
+            parent_id=None,
+            depth=0,
+            name="Problem Statement",
+            details=problem,
+            status="searching",
+            probability=1.0,
+        )
+        session.nodes[root.id] = root
+        session.root_id = root.id
+        heapq.heappush(session.queue, (-root.probability, root.id))
+        session.logs.append(_log_entry(f"Session {session_id} started.", "system"))
+        self.sessions[session_id] = session
+
+        worker = threading.Thread(target=self._search_loop, args=(session,), daemon=True)
+        session.thread = worker
+        worker.start()
+        return session
+
+    def get_session(self, session_id: str) -> Optional[SearchSession]:
+        return self.sessions.get(session_id)
+
+    def stop_session(self, session_id: str) -> bool:
+        session = self.sessions.get(session_id)
+        if not session:
+            return False
+        session.stop_event.set()
+        session.status = "stopped"
+        session.logs.append(_log_entry("Session stopped by user.", "system"))
+        return True
+
+    def _search_loop(self, session: SearchSession) -> None:
+        try:
+            while session.queue and not session.stop_event.is_set():
+                _, node_id = heapq.heappop(session.queue)
+                node = session.nodes.get(node_id)
+                if not node or node.status in {"verified", "failed"}:
+                    continue
+                if node.depth == 0:
+                    self._expand_strategies(session, node)
+                elif node.depth == 1:
+                    self._expand_refinements(session, node)
+                else:
+                    solved = self._formalize_and_verify(session, node)
+                    if solved:
+                        break
+        except Exception as exc:
+            session.logs.append(_log_entry(f"Fatal error: {exc}", "error"))
+            session.status = "failed"
+        finally:
+            if session.status == "running":
+                session.status = "failed" if not session.final_answer else "completed"
+
+    def _expand_strategies(self, session: SearchSession, node: SearchNode) -> None:
+        session.logs.append(_log_entry("Phase 1: Generating strategies...", "system"))
+        try:
+            strategies = generate_strategies_llm(session.problem)
+        except Exception as exc:
+            session.logs.append(_log_entry(f"Strategy generation failed: {exc}", "error"))
+            node.status = "failed"
+            return
+
+        if not strategies:
+            node.status = "failed"
+            session.logs.append(_log_entry("No strategies returned.", "error"))
+            return
+
+        sorted_strats = sorted(
+            strategies, key=lambda s: float(s.get("probability", 0)), reverse=True
+        )
+        for strat in sorted_strats[: session.beam_width]:
+            child = SearchNode(
+                id=_node_id(),
+                parent_id=node.id,
+                depth=1,
+                name=strat.get("strategyName") or strat.get("name") or "Strategy",
+                details=strat.get("description", ""),
+                status="pending",
+                probability=float(strat.get("probability", 0)),
+            )
+            session.nodes[child.id] = child
+            node.children.append(child.id)
+            heapq.heappush(session.queue, (-child.probability, child.id))
+        node.status = "partial"
+
+    def _expand_refinements(self, session: SearchSession, node: SearchNode) -> None:
+        session.logs.append(_log_entry(f"Expanding strategy: {node.name}", "info"))
+        context = node.details
+        try:
+            refinements = generate_refinements_llm(session.problem, node.details, context=context)
+        except Exception as exc:
+            session.logs.append(_log_entry(f"Refinement failed: {exc}", "error"))
+            node.status = "failed"
+            return
+
+        if not refinements:
+            node.status = "failed"
+            session.logs.append(_log_entry("No refinements returned.", "error"))
+            return
+
+        sorted_refs = sorted(refinements, key=lambda r: float(r.get("probability", 0)), reverse=True)
+        for ref in sorted_refs[: session.beam_width]:
+            child = SearchNode(
+                id=_node_id(),
+                parent_id=node.id,
+                depth=node.depth + 1,
+                name=ref.get("name") or ref.get("stepName") or "Sub-goal",
+                details=ref.get("details", ""),
+                status="pending",
+                probability=float(ref.get("probability", 0)),
+            )
+            session.nodes[child.id] = child
+            node.children.append(child.id)
+            heapq.heappush(session.queue, (-child.probability, child.id))
+        node.status = "partial"
+
+    def _formalize_and_verify(self, session: SearchSession, node: SearchNode) -> bool:
+        session.logs.append(_log_entry(f"Formalizing tactic: {node.name}", "info"))
+        parent = session.nodes.get(node.parent_id) if node.parent_id else None
+        context = "\n\n".join(
+            filter(
+                None,
+                [
+                    parent.details if parent else "",
+                    parent.goal_state if parent else "",
+                    parent.lean_code if parent else "",
+                    node.details,
+                ],
+            )
+        )
+        try:
+            formal = formalize_llm(session.problem, node.details or node.name, context=context)
+        except Exception as exc:
+            session.logs.append(_log_entry(f"Formalization failed: {exc}", "error"))
+            node.status = "failed"
+            return False
+
+        lean_code = (formal.get("code") or "").strip()
+        if not lean_code or "sorry" in lean_code.lower():
+            node.status = "failed"
+            session.logs.append(_log_entry(f"Formalization invalid for {node.name}.", "error"))
+            return False
+
+        accumulated_code = "\n\n".join(filter(None, [parent.lean_code if parent else "", lean_code]))
+        verification = self._verify_with_repairs(
+            session, node, accumulated_code, lean_code, parent.goal_state if parent else ""
+        )
+
+        if verification:
+            node.status = "verified"
+            node.lean_code = accumulated_code
+            node.goal_state = verification["goal_state"]
+            session.final_answer = verification["final_answer"]
+            session.logs.append(_log_entry("Proof successfully constructed!", "success"))
+            session.status = "completed"
+            return True
+        else:
+            node.status = "failed"
+            return False
+
+    def _verify_with_repairs(
+        self,
+        session: SearchSession,
+        node: SearchNode,
+        accumulated_code: str,
+        new_snippet: str,
+        goal_state: str,
+    ) -> Optional[Dict[str, str]]:
+        lean = session.lean
+        if not lean:
+            session.logs.append(_log_entry("Lean REPL unavailable.", "error"))
+            return None
+
+        snippet = accumulated_code
+        success, diagnostics, goal = lean.run(snippet)
+        node.goal_state = goal or goal_state
+        if success:
+            final_answer = summarize_llm(session.problem, node.details or node.name, snippet)
+            return {"goal_state": node.goal_state, "final_answer": final_answer.strip()}
+
+        session.logs.append(_log_entry(f"Lean error for {node.name}: {diagnostics}", "error"))
+        repair_attempt = 0
+        lean_context = node.details or node.name
+
+        while repair_attempt < MAX_REPAIR_ATTEMPTS and not session.stop_event.is_set():
+            repair_attempt += 1
+            session.logs.append(
+                _log_entry(f"Repair attempt {repair_attempt} for {node.name}", "system")
+            )
+            try:
+                repaired = repair_llm(
+                    session.problem,
+                    node.details or node.name,
+                    new_snippet,
+                    diagnostics,
+                    context=lean_context,
+                    goal_state=node.goal_state,
+                )
+            except Exception as exc:
+                session.logs.append(_log_entry(f"Repair request failed: {exc}", "error"))
+                return None
+            new_code = (repaired.get("code") or "").strip()
+            if not new_code or "sorry" in new_code.lower():
+                session.logs.append(_log_entry("Repair produced invalid code.", "error"))
+                return None
+            snippet = "\n\n".join(
+                filter(None, [accumulated_code.replace(new_snippet, "").strip(), new_code])
+            )
+            new_snippet = new_code
+            success, diagnostics, goal = lean.run(snippet)
+            node.goal_state = goal or node.goal_state
+            if success:
+                final_answer = summarize_llm(session.problem, node.details or node.name, snippet)
+                return {"goal_state": node.goal_state, "final_answer": final_answer.strip()}
+            session.logs.append(_log_entry(f"Lean error persists: {diagnostics}", "error"))
+        return None
+
+    def serialize_session(self, session: SearchSession) -> Dict[str, Any]:
+        tree = self._build_tree(session, session.root_id)
+        return {
+            "sessionId": session.id,
+            "status": session.status,
+            "finalAnswer": session.final_answer,
+            "tree": tree,
+            "logs": session.logs,
+        }
+
+    def _build_tree(self, session: SearchSession, node_id: str) -> Dict[str, Any]:
+        node = session.nodes[node_id]
+        return {
+            "id": node.id,
+            "name": node.name,
+            "details": node.details,
+            "status": node.status,
+            "probability": node.probability,
+            "goalState": node.goal_state,
+            "children": [self._build_tree(session, child_id) for child_id in node.children],
+        }
