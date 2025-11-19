@@ -155,7 +155,7 @@ class SearchManager:
             depth=0,
             name="Problem Statement",
             details=problem,
-            status="searching",
+            status="pending",
             probability=1.0,
         )
         session.nodes[root.id] = root

@@ -1,6 +1,7 @@
 import json
 import queue
 import threading
+import time
 from pathlib import Path
 from subprocess import Popen, PIPE
 from typing import Any, Dict, List, Optional, Tuple
@@ -64,13 +65,23 @@ class LeanServerProcess:
 
     def verify(self, text: str, timeout: float = 5.0) -> Tuple[bool, str, str]:
         self.update_text(text)
+        
+        # 1. Collect diagnostics (wait for Lean to check syntax)
         diagnostics = self._collect_diagnostics(timeout=timeout)
         success = len(diagnostics) == 0
+        
         message = "\n".join(
             f"{diag.get('message')}"
             for diag in diagnostics
         ).strip() or ("Lean verification succeeded." if success else "Lean verification failed.")
-        goal_state = self._request_goal_state(text)
+        
+        # 2. Request Goal State with Stability Check
+        # If success is True, we MUST ensure we get the correct goal state.
+        # Sometimes Lean processes 'didChange' fast but 'plainGoal' hits before info tree is ready.
+        goal_state = ""
+        if success:
+            goal_state = self._request_goal_state_stable(text)
+        
         return success, message, goal_state
 
     def shutdown(self) -> None:
@@ -84,6 +95,19 @@ class LeanServerProcess:
         self._running = False
         if self.proc:
             self.proc.kill()
+
+    def _request_goal_state_stable(self, text: str, retries: int = 3, delay: float = 0.3) -> str:
+        """Attempts to fetch goal state, retrying if empty to avoid race conditions
+        where Lean hasn't finished elaborating the new tactic yet."""
+        for i in range(retries):
+            gs = self._request_goal_state(text)
+            if gs.strip():
+                return gs
+            # If empty, wait a bit and retry, just in case it's a race condition.
+            # Only if it's truly solved will it remain empty consistently.
+            if i < retries - 1:
+                time.sleep(delay)
+        return ""
 
     def _request_goal_state(self, text: str) -> str:
         lines = text.splitlines()
@@ -109,12 +133,13 @@ class LeanServerProcess:
     def _collect_diagnostics(self, timeout: float) -> List[Dict[str, Any]]:
         diagnostics: List[Dict[str, Any]] = []
         try:
+            # Wait for the first diagnostic message
             diag = self._diagnostics_queue.get(timeout=timeout)
             diagnostics = diag
-            # Drain any immediate follow-up diagnostics
+            # Drain any immediate follow-up diagnostics (like separate info/warnings)
             while True:
                 diag = self._diagnostics_queue.get_nowait()
-                diagnostics = diag
+                diagnostics = diag # Usually the last one is the most 'current' for the file
         except queue.Empty:
             pass
         return diagnostics
