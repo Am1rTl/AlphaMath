@@ -278,6 +278,63 @@ button.primary:disabled {
   overflow-wrap: anywhere;
 }
 
+.final-answer.loading {
+  position: relative;
+  padding-left: 2rem;
+  color: var(--muted);
+}
+
+.final-answer.loading::before {
+  content: "";
+  position: absolute;
+  left: 0.75rem;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(148, 163, 184, 0.6);
+  border-top-color: var(--accent);
+  animation: spin 1s linear infinite;
+}
+
+.lean-panel {
+  margin-top: 1rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+  padding-top: 0.75rem;
+}
+
+.lean-panel.hidden {
+  display: none;
+}
+
+.lean-panel .panel-header.small {
+  font-size: 0.65rem;
+  letter-spacing: 0.2em;
+  color: var(--muted);
+  margin-bottom: 0.25rem;
+}
+
+#node-lean-code {
+  background: rgba(2, 6, 23, 0.6);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.5rem;
+  font-size: 0.75rem;
+  color: var(--text);
+  max-height: 200px;
+  overflow: auto;
+}
+
+@keyframes spin {
+  from {
+    transform: translateY(-50%) rotate(0deg);
+  }
+  to {
+    transform: translateY(-50%) rotate(360deg);
+  }
+}
+
 .log-entry {
   background: rgba(2, 6, 23, 0.75);
   border: 1px solid rgba(148, 163, 184, 0.1);

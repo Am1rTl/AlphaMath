@@ -18,6 +18,8 @@ const elements = {
   nodeTitle: document.getElementById("node-title"),
   nodeStatus: document.getElementById("node-status"),
   nodeDetails: document.getElementById("node-details"),
+  leanPanel: document.getElementById("lean-panel"),
+  nodeLeanCode: document.getElementById("node-lean-code"),
   logsContainer: document.getElementById("logs"),
   treeWrapper: document.getElementById("tree-wrapper"),
   treeCanvas: d3.select("#tree-canvas"),
@@ -57,21 +59,28 @@ const renderLogs = () => {
     .join("");
 };
 
-const updateIndicators = (status = "idle") => {
+const updateIndicators = (status = "idle", latestMessage = "") => {
   const isSolving = status === "running";
   elements.statusIndicator.textContent = `STATUS: ${status.toUpperCase()}`;
-  elements.phaseIndicator.textContent = `PHASE: ${status}`;
+  elements.phaseIndicator.textContent = latestMessage
+    ? `PHASE: ${status} – ${latestMessage}`
+    : `PHASE: ${status}`;
   elements.solveButton.textContent = isSolving ? "Solving..." : "PROVE";
   elements.solveButton.disabled = isSolving;
 };
 
-const setFinalAnswer = (text) => {
-  if (elements.finalAnswer) {
-    elements.finalAnswer.textContent = text;
-  }
+const setFinalAnswer = (text, loading = false) => {
+  if (!elements.finalAnswer) return;
+  elements.finalAnswer.textContent = text;
+  elements.finalAnswer.classList.toggle("loading", loading);
 };
 
-setFinalAnswer(defaultFinalAnswer);
+setFinalAnswer(defaultFinalAnswer, false);
+
+const refreshTree = () => {
+  renderTree();
+  updateNodeDetails();
+};
 
 const updateNodeDetails = () => {
   const node = findNode(treeData, selectedNodeId) || treeData;
@@ -79,6 +88,14 @@ const updateNodeDetails = () => {
   elements.nodeStatus.textContent = node.status;
   elements.nodeStatus.className = `badge ${node.status}`;
   elements.nodeDetails.textContent = node.details || "-- No details available --";
+  const leanCode = (node.leanCode || "").trim();
+  if (leanCode) {
+    elements.nodeLeanCode.textContent = leanCode;
+    elements.leanPanel.classList.remove("hidden");
+  } else {
+    elements.nodeLeanCode.textContent = "-- No Lean code generated yet --";
+    elements.leanPanel.classList.add("hidden");
+  }
 };
 
 const renderTree = () => {
@@ -227,6 +244,7 @@ const normalizeNode = (node) => {
     details: node.details,
     probability: node.probability || 0,
     goalState: node.goalState || "",
+    leanCode: node.leanCode || "",
     children: (node.children || []).map((child) => normalizeNode(child)).filter(Boolean),
   };
 };
@@ -282,10 +300,21 @@ const pollSession = async () => {
     treeData = normalizeNode(data.tree) || treeData;
     logs = data.logs || [];
     computeSolutionPath();
-    setFinalAnswer(data.finalAnswer || defaultFinalAnswer);
+    const finalText = (data.finalAnswer || "").trim();
+    const statusLower = (data.status || "").toLowerCase();
+    if (finalText) {
+      setFinalAnswer(finalText, false);
+    } else if (statusLower === "running") {
+      setFinalAnswer("Computing final answer…", true);
+    } else if (statusLower === "completed") {
+      setFinalAnswer("Summarizing result…", true);
+    } else {
+      setFinalAnswer(defaultFinalAnswer, false);
+    }
     renderLogs();
     refreshTree();
-    updateIndicators(data.status || "idle");
+    const latestLog = logs.length ? logs[logs.length - 1] : null;
+    updateIndicators(data.status || "idle", latestLog?.message || "");
     if (["completed", "failed", "stopped"].includes((data.status || "").toLowerCase())) {
       clearInterval(pollHandle);
       pollHandle = null;
@@ -295,6 +324,7 @@ const pollSession = async () => {
     }
   } catch (error) {
     console.error("Polling error", error);
+    elements.phaseIndicator.textContent = `PHASE: error`;
   }
 };
 
@@ -322,15 +352,17 @@ const startSolver = async () => {
     };
     selectedNodeId = "root";
     solutionPathIds = new Set();
-    setFinalAnswer("Searching for a solution...");
+    setFinalAnswer("Computing final answer…", true);
     renderLogs();
     refreshTree();
-    updateIndicators("running");
+    updateIndicators("running", "initialising session…");
     elements.solveButton.disabled = true;
     elements.solveButton.textContent = "Solving...";
     if (pollHandle) clearInterval(pollHandle);
     pollHandle = setInterval(pollSession, 2000);
+    await pollSession();
   } catch (error) {
+    elements.phaseIndicator.textContent = `PHASE: error – ${error.message}`;
     alert(`Failed to start session: ${error.message}`);
   }
 };
