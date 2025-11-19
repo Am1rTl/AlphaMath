@@ -1,0 +1,5 @@
+{
+  "name": "OpenProof Simulator",
+  "description": "A conceptual simulation of an automated formal mathematics prover, mimicking the workflow of systems like AlphaProof using Gemini 2.5 and D3 visualizations.",
+  "requestFramePermissions": []
+}

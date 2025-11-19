@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MathAG · AlphaProof Simulator</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+  <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
+</head>
+<body>
+  <div class="page">
+    <header class="top-bar">
+      <div class="logo">
+        <div class="icon">∏</div>
+        <div>
+          <div class="title">MathAG · AlphaProof</div>
+          <div class="subtitle">Automated Lean Proof Explorer</div>
+        </div>
+      </div>
+      <div class="status-group">
+        <div id="status-indicator">STATUS: READY</div>
+        <div id="phase-indicator">PHASE: idle</div>
+        <div id="beam-indicator">BEAM_WIDTH: 3</div>
+      </div>
+    </header>
+
+    <main class="main">
+      <section class="input-panel">
+        <div class="input-group">
+          <label for="problem-input">Problem Statement</label>
+          <textarea id="problem-input" rows="4" spellcheck="false"></textarea>
+        </div>
+        <button id="solve-button" class="primary">PROVE</button>
+      </section>
+
+      <section class="panel final-panel">
+        <div class="panel-header">Final Answer</div>
+        <div id="final-answer" class="final-answer">Awaiting solution...</div>
+      </section>
+
+      <section class="dashboard">
+        <div class="panel tree-panel">
+          <div class="panel-header">Parallel Beam Search</div>
+          <div id="tree-wrapper">
+            <svg id="tree-canvas"></svg>
+          </div>
+        </div>
+
+        <div class="panel inspector-panel">
+          <div class="panel-header">Node Inspector</div>
+          <div class="node-info">
+            <h3 id="node-title">Problem Statement</h3>
+            <div id="node-status" class="badge">PENDING</div>
+            <pre id="node-details">Waiting for problem input...</pre>
+          </div>
+        </div>
+
+        <div class="panel log-panel">
+          <div class="panel-header">Solver Logs</div>
+          <div id="logs" class="logs"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
