@@ -158,3 +158,36 @@ def summarize_llm(problem: str, tactic: str, code: str) -> str:
         max_tokens=200,
     )
     return response.get("answer") or response.get("summary") or response.get("raw_response", "")
+
+
+def score_tactic_llm(problem: str, goal_state: str, tactic: str) -> float:
+    user_prompt = f"""
+    You are a critic that evaluates Lean tactics.
+
+    Goal state:
+    ```
+    {goal_state}
+    ```
+
+    Proposed tactic:
+    ```
+    {tactic}
+    ```
+
+    Return JSON {{"score": number between 0 and 1}} indicating how helpful this tactic is in reaching the goal.
+    """
+
+    response = _client().chat_json(
+        [
+            {
+                "role": "system",
+                "content": "You score Lean tactics on how helpful they are in reaching the goal.",
+            },
+            {"role": "user", "content": user_prompt},
+        ],
+        max_tokens=150,
+    )
+    try:
+        return float(response.get("score", 0.5))
+    except (TypeError, ValueError):
+        return 0.5

@@ -1,16 +1,17 @@
-import heapq
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+import math
 
 from lean_server import LeanServerProcess
 from llm_prompts import (
     formalize_llm,
     generate_refinements_llm,
     generate_strategies_llm,
+    score_tactic_llm,
     repair_llm,
     summarize_llm,
 )
@@ -43,6 +44,8 @@ class SearchNode:
     children: List[str] = field(default_factory=list)
     lean_code: str = ""
     goal_state: str = ""
+    visits: int = 0
+    value: float = 0.0
 
 
 @dataclass
@@ -54,7 +57,6 @@ class SearchSession:
     nodes: Dict[str, SearchNode] = field(default_factory=dict)
     root_id: str = ""
     final_answer: str = ""
-    queue: List[Tuple[float, str]] = field(default_factory=list)
     lean: Optional[LeanServerProcess] = None
     beam_width: int = 3
     stop_event: threading.Event = field(default_factory=threading.Event)
@@ -86,7 +88,6 @@ class SearchManager:
         )
         session.nodes[root.id] = root
         session.root_id = root.id
-        heapq.heappush(session.queue, (-root.probability, root.id))
         session.logs.append(_log_entry(f"Session {session_id} started.", "system"))
         self.sessions[session_id] = session
 
@@ -111,17 +112,21 @@ class SearchManager:
 
     def _search_loop(self, session: SearchSession) -> None:
         try:
-            while session.queue and not session.stop_event.is_set():
-                _, node_id = heapq.heappop(session.queue)
-                node = session.nodes.get(node_id)
-                if not node or node.status in {"verified", "failed"}:
+            while not session.stop_event.is_set() and session.status == "running":
+                node = self._select_node(session)
+                if not node:
+                    break
+                if node.status in {"verified", "failed"}:
                     continue
                 if node.depth == 0:
                     self._expand_strategies(session, node)
+                    self._backpropagate(session, node.id, 0.0)
                 elif node.depth == 1:
                     self._expand_refinements(session, node)
+                    self._backpropagate(session, node.id, 0.0)
                 else:
-                    solved = self._formalize_and_verify(session, node)
+                    value, solved = self._formalize_and_verify(session, node)
+                    self._backpropagate(session, node.id, value)
                     if solved:
                         break
         except Exception as exc:
@@ -162,7 +167,6 @@ class SearchManager:
             )
             session.nodes[child.id] = child
             node.children.append(child.id)
-            heapq.heappush(session.queue, (-child.probability, child.id))
         node.status = "partial"
 
     def _expand_refinements(self, session: SearchSession, node: SearchNode) -> None:
@@ -193,7 +197,6 @@ class SearchManager:
             )
             session.nodes[child.id] = child
             node.children.append(child.id)
-            heapq.heappush(session.queue, (-child.probability, child.id))
         node.status = "partial"
 
     def _formalize_and_verify(self, session: SearchSession, node: SearchNode) -> bool:
@@ -221,9 +224,16 @@ class SearchManager:
         if not lean_code or "sorry" in lean_code.lower():
             node.status = "failed"
             session.logs.append(_log_entry(f"Formalization invalid for {node.name}.", "error"))
-            return False
+            return 0.0, False
 
         accumulated_code = "\n\n".join(filter(None, [parent.lean_code if parent else "", lean_code]))
+        critic_score = score_tactic_llm(
+            session.problem,
+            parent.goal_state if parent else node.goal_state,
+            lean_code or node.details or node.name,
+        )
+        node.probability = critic_score
+
         verification = self._verify_with_repairs(
             session, node, accumulated_code, lean_code, parent.goal_state if parent else ""
         )
@@ -235,10 +245,10 @@ class SearchManager:
             session.final_answer = verification["final_answer"]
             session.logs.append(_log_entry("Proof successfully constructed!", "success"))
             session.status = "completed"
-            return True
+            return 1.0, True
         else:
             node.status = "failed"
-            return False
+            return critic_score, False
 
     def _verify_with_repairs(
         self,
@@ -296,6 +306,34 @@ class SearchManager:
                 return {"goal_state": node.goal_state, "final_answer": final_answer.strip()}
             session.logs.append(_log_entry(f"Lean error persists: {diagnostics}", "error"))
         return None
+
+    def _select_node(self, session: SearchSession) -> Optional[SearchNode]:
+        root = session.nodes.get(session.root_id)
+        if not root:
+            return None
+        node = root
+        while node.children:
+            children = [session.nodes[cid] for cid in node.children]
+            node = max(children, key=lambda child: self._uct_value(node, child))
+            if node.visits == 0 or not node.children:
+                break
+        return node
+
+    def _uct_value(self, parent: SearchNode, child: SearchNode, c: float = 1.4) -> float:
+        if child.status == "failed":
+            return float("-inf")
+        if child.visits == 0:
+            return float("inf")
+        exploitation = child.value
+        exploration = c * math.sqrt(math.log(parent.visits + 1) / (child.visits))
+        return exploitation + exploration
+
+    def _backpropagate(self, session: SearchSession, node_id: str, value: float) -> None:
+        current = session.nodes.get(node_id)
+        while current:
+            current.visits += 1
+            current.value += (value - current.value) / current.visits
+            current = session.nodes.get(current.parent_id) if current.parent_id else None
 
     def serialize_session(self, session: SearchSession) -> Dict[str, Any]:
         tree = self._build_tree(session, session.root_id)
