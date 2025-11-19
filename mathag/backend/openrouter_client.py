@@ -47,7 +47,7 @@ class OpenRouterClient:
         response = self.client.chat.completions.create(
             model=kwargs.pop("model", self.model),
             messages=messages,
-            max_tokens=kwargs.pop("max_tokens", 1024),
+            max_tokens=kwargs.pop("max_tokens", 64000),
             extra_headers=kwargs.pop("extra_headers", self._default_headers),
             extra_body=kwargs.pop("extra_body", {}),
             **kwargs,

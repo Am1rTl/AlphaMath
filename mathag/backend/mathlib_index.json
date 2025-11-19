@@ -1,0 +1,22 @@
+[
+  {
+    "name": "Nat.mul_right_cancel",
+    "statement": "For natural numbers a, b, c with c > 0, a * c = b * c → a = b. Helpful when proving divisibility facts."
+  },
+  {
+    "name": "Int.emod_eq_of_lt",
+    "statement": "Describes parity by splitting integers into even and odd cases using modulus." 
+  },
+  {
+    "name": "Nat.succ_mul",
+    "statement": "(Nat.succ n) * m = m + n * m. Useful to expand squares like (2k+1)^2." 
+  },
+  {
+    "name": "Nat.coprime_iff_gcd_eq_one",
+    "statement": "Odd numbers are coprime with 2; use gcd lemmas to reason about parity." 
+  },
+  {
+    "name": "Finset.card_eq_sum_ones",
+    "statement": "Counts elements in a finite set; useful when reasoning about exact coverage counts." 
+  }
+]
