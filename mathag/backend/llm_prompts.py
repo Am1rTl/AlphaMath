@@ -206,3 +206,36 @@ def score_tactic_llm(problem: str, goal_state: str, tactic: str) -> float:
         return float(response.get("score", 0.5))
     except (TypeError, ValueError):
         return 0.5
+
+
+def evaluate_goal_llm(problem: str, goal_state: str) -> float:
+    if not goal_state:
+        return 1.0
+    prompt = f"""
+    You are a Lean critic evaluating proof progress.
+
+    Problem:
+    {problem}
+
+    Current goal state:
+    ```
+    {goal_state}
+    ```
+
+    Estimate the probability (0.0 to 1.0) that this goal can be proven easily from here.
+    Respond with JSON {{"score": number}}.
+    """
+    response = _client().chat_json(
+        [
+            {
+                "role": "system",
+                "content": "You judge how close a Lean goal is to completion.",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        max_tokens=120,
+    )
+    try:
+        return float(response.get("score", 0.5))
+    except (TypeError, ValueError):
+        return 0.5

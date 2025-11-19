@@ -3,12 +3,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-import json
 import math
+import json
 from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
+from sentence_transformers import SentenceTransformer
 
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+BASE_DIR = Path(__file__).resolve().parents[1]
 
 from lean_server import LeanServerProcess
 from llm_prompts import (
@@ -16,6 +17,7 @@ from llm_prompts import (
     generate_refinements_llm,
     generate_strategies_llm,
     score_tactic_llm,
+    evaluate_goal_llm,
     repair_llm,
     summarize_llm,
 )
@@ -50,6 +52,7 @@ class SearchNode:
     goal_state: str = ""
     visits: int = 0
     value: float = 0.0
+    state_value: float = 0.0
 
 
 @dataclass
@@ -73,8 +76,8 @@ class SearchManager:
         self.lean_root = lean_root
         self.index_path = BASE_DIR / "backend" / "mathlib_index.json"
         self.mathlib_docs: List[Dict[str, str]] = []
-        self.vectorizer: Optional[TfidfVectorizer] = None
-        self.tfidf_matrix = None
+        self.embedding_model: Optional[SentenceTransformer] = None
+        self.embedding_matrix: Optional[np.ndarray] = None
         self._load_search_index()
 
     def _load_search_index(self):
@@ -87,8 +90,9 @@ class SearchManager:
                     for doc in self.mathlib_docs
                 ]
                 if corpus:
-                    self.vectorizer = TfidfVectorizer(stop_words="english")
-                    self.tfidf_matrix = self.vectorizer.fit_transform(corpus)
+                    self.embedding_model = SentenceTransformer("sentence-transformers/paraphrase-MiniLM-L6-v2")
+                    embeddings = self.embedding_model.encode(corpus, convert_to_numpy=True, normalize_embeddings=True)
+                    self.embedding_matrix = embeddings
                     print(f"[RAG] Loaded {len(corpus)} mathlib entries.")
             else:
                 print("[RAG] mathlib_index.json not found.")
@@ -96,15 +100,15 @@ class SearchManager:
             print(f"[RAG] Initialization error: {exc}")
 
     def _retrieve_hints(self, query: str, top_k: int = 3) -> List[Dict[str, str]]:
-        if not self.vectorizer or not self.tfidf_matrix or not query:
+        if not self.embedding_model or self.embedding_matrix is None or not query:
             return []
         try:
-            query_vec = self.vectorizer.transform([query])
-            scores = cosine_similarity(query_vec, self.tfidf_matrix).flatten()
-            top_indices = scores.argsort()[::-1][:top_k]
+            query_vec = self.embedding_model.encode([query], convert_to_numpy=True, normalize_embeddings=True)[0]
+            scores = np.dot(self.embedding_matrix, query_vec)
+            top_indices = np.argsort(scores)[::-1][:top_k]
             hints = []
             for idx in top_indices:
-                if scores[idx] > 0.05:
+                if scores[idx] > 0.2:
                     hints.append(self.mathlib_docs[idx])
             return hints
         except Exception as exc:
@@ -300,10 +304,14 @@ class SearchManager:
             session.final_answer = verification["final_answer"]
             session.logs.append(_log_entry("Proof successfully constructed!", "success"))
             session.status = "completed"
-            return 1.0, True
+            node.state_value = 1.0
+            combined = 0.3 * critic_score + 0.7 * node.state_value
+            return combined, True
         else:
             node.status = "failed"
-            return critic_score, False
+            node.state_value = evaluate_goal_llm(session.problem, node.goal_state)
+            combined = 0.3 * critic_score + 0.7 * node.state_value
+            return combined, False
 
     def _verify_with_repairs(
         self,
