@@ -25,12 +25,15 @@ def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dic
     4. **Modular arithmetic**: Use 'n % 2 = 0' or 'n % 2 = 1' if Even/Odd predicates are not enough.
     5. Check the Goal State carefully.
     6. If referenced theorems are provided, use their EXACT names.
+    7. **Never output '...' or placeholders**. Write complete, valid Lean code.
     
     STRATEGY TIPS:
     - For simple arithmetic or algebra equality, try tactics: "ring", "linarith", or "simp".
     - For Integers (Int): Induction works differently than Nat. Avoid "induction n" unless you handle 'ofNat' and 'negSucc'. Use "cases n" or "intro" mostly.
     - Do NOT guess theorem names (like Int.pow_two). Instead, unfold definitions: "unfold Even at *", or use "simp [Even]".
     - Avoid "split" tactic unless the goal has if/else or match expressions.
+    - **Variable renaming**: When using cases or induction, be careful with variable names. Look at the Goal State to see generated names (like n✝). You may need to rename them using "rename_i".
+    - **Check goal type**: If the goal is "Even n" (not an implication), do NOT use "intro". Only use "intro" when the goal is an implication (→) or universal quantifier (∀).
     {hints_text}
 
     Previous code:
