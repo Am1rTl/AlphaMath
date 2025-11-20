@@ -261,20 +261,34 @@ class SearchManager:
             if not candidate:
                 continue
             
+            # [FIX] Добавляем 'skip', чтобы Lean не падал с ошибкой "unexpected end of input"
+            # если код заканчивается на ':= by'.
             if is_root_formalization:
-                # Добавляем импорты для Mathlib типов
-                full_code = f"import Mathlib\n\n{candidate}"
+                # Код для проверки (с фиктивной тактикой)
+                verification_code = f"import Mathlib\n\n{candidate}\n  skip"
+                # Код для сохранения (чистый, чтобы дальше продолжать доказательство)
+                storage_code = f"import Mathlib\n\n{candidate}"
             else:
-                full_code = f"{context_code}\n{candidate}".strip()
+                verification_code = f"{context_code}\n{candidate}".strip()
+                storage_code = verification_code
 
             # [FIX] Увеличиваем таймаут до 60 секунд для импорта Mathlib
-            verify_timeout = 60.0 if is_root_formalization else 10.0
+            verify_timeout = 60.0 if is_root_formalization else 15.0
             
-            success, msg, new_goal_state = session.lean.verify(full_code, timeout=verify_timeout)
+            # Проверяем verification_code, но сохраняем storage_code
+            success, msg, new_goal_state = session.lean.verify(verification_code, timeout=verify_timeout)
             
             if success:
                 created_children = True
+                
+                # Если мы использовали 'skip', цель не закрыта, даже если Lean так не считает
+                # (хотя skip не закрывает цели, но на всякий случай)
                 is_complete = not new_goal_state.strip()
+                
+                # Если это начало доказательства, оно точно не закончено
+                if is_root_formalization:
+                    is_complete = False
+
                 child_status = "verified" if is_complete else "pending"
                 
                 score = 1.0 if is_root_formalization else evaluate_goal_llm(session.problem, new_goal_state)
@@ -292,7 +306,7 @@ class SearchManager:
                     details=new_goal_state if not is_complete else "Q.E.D.",
                     status=child_status,
                     probability=node.probability * (0.95 if is_root_formalization else 0.9), 
-                    lean_code=full_code,
+                    lean_code=storage_code,  # Сохраняем код БЕЗ skip
                     goal_state=new_goal_state,
                     value=score
                 )

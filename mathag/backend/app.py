@@ -28,15 +28,13 @@ logging.basicConfig(level=logging.INFO if args.debug_log else logging.WARNING)
 logger = logging.getLogger("mathag.agent")
 logger.setLevel(logging.INFO if args.debug_log else logging.WARNING)
 
-# Определяем пути
-BASE_DIR = Path(__file__).resolve().parents[1]  # Папка mathag/
-LEAN_ROOT = BASE_DIR / "Lean"                   # Папка mathag/Lean
+BASE_DIR = Path(__file__).resolve().parents[1]
+LEAN_ROOT = BASE_DIR / "Lean"
 
-# --- ЛОГИКА АВТОМАТИЧЕСКОЙ НАСТРОЙКИ LEAN ---
+# --- ЛОГИКА АВТОМАТИЧЕСКОЙ НАСТРОЙКИ LEAN (ИСПРАВЛЕНАЯ) ---
 def ensure_lean_environment():
     """
-    Проверяет наличие проекта Lean и Mathlib.
-    Если их нет или они не собраны, выполняет настройку.
+    Гарантирует наличие проекта Lean и собранной Mathlib.
     """
     logger.info("Checking Lean environment...")
     
@@ -44,46 +42,59 @@ def ensure_lean_environment():
         try:
             logger.info(f"Running: {' '.join(cmd)}")
             subprocess.run(cmd, check=True, cwd=cwd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            logger.info(f"SUCCESS: {desc}")
         except subprocess.CalledProcessError as e:
             logger.error(f"Failed to {desc}: {e}")
-            # Не выходим критически, так как возможно пользователь хочет запустить сервер 
-            # даже с неработающим Lean, но предупреждаем
-            print(f"WARNING: Lean setup failed ({desc}). Proof verification may not work.")
+            error_msg = e.stderr.decode('utf-8', errors='ignore') if e.stderr else str(e)
+            print(f"WARNING: Lean setup failed ({desc}).\nCommand: {' '.join(cmd)}\nError: {error_msg}")
         except FileNotFoundError:
             logger.error("Lake/Lean not found in PATH.")
             print("WARNING: 'lake' executable not found. Is Lean 4 installed?")
 
-    # 1. Если папки нет, создаем проект
+    # 1. Создаем проект, если папки нет или она пуста
+    # Используем 'math_project' как имя пакета, чтобы избежать ошибки 'reserved package name'
     if not LEAN_ROOT.exists():
-        logger.info("Lean folder not found. Initializing new project with mathlib...")
-        run_cmd(["lake", "new", "Lean", "math"], cwd=BASE_DIR, desc="init lean project")
+        logger.info("Lean folder not found. Initializing new project 'math_project' in Lean folder...")
+        LEAN_ROOT.mkdir(parents=True, exist_ok=True)
+        run_cmd(["lake", "init", "math_project", "math"], cwd=LEAN_ROOT, desc="init lean project")
     
-    # 2. Проверяем наличие lakefile (признак валидного проекта)
+    # Если папка есть, но нет файла конфигурации (возможно, прошлая инициализация упала)
+    if LEAN_ROOT.exists() and not (LEAN_ROOT / "lakefile.lean").exists() and not (LEAN_ROOT / "lakefile.toml").exists():
+         logger.info("Lean folder exists but is empty/broken. Re-initializing...")
+         run_cmd(["lake", "init", "math_project", "math"], cwd=LEAN_ROOT, desc="init lean project")
+
+    # Проверяем, создался ли файл конфигурации
     if not (LEAN_ROOT / "lakefile.lean").exists() and not (LEAN_ROOT / "lakefile.toml").exists():
-        logger.warning("Lean folder exists but no lakefile found. Skipping setup.")
+        logger.warning("Lean setup apparently failed (no lakefile found). Skipping build step.")
         return
 
-    # 3. Проверяем, скачан ли кэш Mathlib (наличие папки .lake/build/ir/Mathlib обычно говорит о сборке, 
-    # но проще проверить наличие .lake/packages/mathlib)
-    # Для надежности запускаем cache get, это быстро, если уже скачано.
-    # Но чтобы не тормозить каждый запуск, можно проверить наличие директории.
-    mathlib_path = LEAN_ROOT / ".lake" / "packages" / "mathlib"
-    if not mathlib_path.exists():
-        logger.info("Mathlib not found. Fetching cache...")
-        run_cmd(["lake", "exe", "cache", "get"], cwd=LEAN_ROOT, desc="fetch mathlib cache")
-        logger.info("Building project...")
-        run_cmd(["lake", "build"], cwd=LEAN_ROOT, desc="build project")
-    else:
-        logger.info("Lean environment appears to be ready.")
+    # 2. Проверяем Mathlib
+    # Проверяем наличие СБОРКИ (Mathlib.olean).
+    mathlib_build_marker = LEAN_ROOT / ".lake" / "build" / "lib" / "Mathlib.olean"
+    mathlib_pkg_dir = LEAN_ROOT / ".lake" / "packages" / "mathlib"
 
-# Запускаем проверку перед стартом всего остального
+    if not mathlib_build_marker.exists():
+        logger.info("Mathlib build artifacts not found. Starting setup process...")
+        
+        # Скачиваем кэш (это быстрее, чем компилировать Mathlib с нуля)
+        # Lake создаст папку packages автоматически при вызове cache get
+        logger.info("Fetching Mathlib cache...")
+        run_cmd(["lake", "exe", "cache", "get"], cwd=LEAN_ROOT, desc="fetch mathlib cache")
+        
+        # Собираем проект
+        logger.info("Building project (this ensures library paths are generated)...")
+        run_cmd(["lake", "build"], cwd=LEAN_ROOT, desc="build project")
+        
+    else:
+        logger.info("Lean environment appears ready (Mathlib built).")
+
+# Запуск проверки при старте
 ensure_lean_environment()
 # --------------------------------------------
 
 app = Flask(__name__, static_folder="../static", template_folder="../templates")
 CORS(app, resources={r"/api/*": {"origins": "*"}})
 
-# Инициализация SearchManager (теперь папка Lean точно должна быть готова)
 search_manager = SearchManager(LEAN_ROOT, logger=logger)
 
 
@@ -129,7 +140,7 @@ def control_session(session_id: str):
     return jsonify({"error": "Unsupported command"}), 400
 
 
-# Legacy endpoints (optional support for external tooling)
+# Legacy endpoints
 @app.route("/api/strategies", methods=["POST"])
 def legacy_strategies():
     data = request.get_json(force=True) or {}
