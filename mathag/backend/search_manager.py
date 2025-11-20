@@ -243,7 +243,21 @@ class SearchManager:
                 return
         else:
             try:
-                candidates = generate_next_tactic(node.goal_state or node.details, context_code)
+                # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
+                # Используем цель как поисковый запрос
+                query = node.goal_state.replace('\n', ' ').strip() or node.details
+                retrieved_hints = self._retrieve_hints(query, top_k=3)
+                
+                if retrieved_hints:
+                    hint_names = [h.get('name', 'unknown') for h in retrieved_hints]
+                    session.logs.append(_log_entry(f"   [RAG] Found hints: {hint_names}", "info"))
+
+                # Передаем найденные подсказки в LLM
+                candidates = generate_next_tactic(
+                    node.goal_state or node.details, 
+                    context_code,
+                    hints=retrieved_hints
+                )
             except Exception as exc:
                 session.logs.append(_log_entry(f"Tactic generation failed: {exc}", "error"))
                 node.status = "failed"

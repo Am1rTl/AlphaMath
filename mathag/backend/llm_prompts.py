@@ -8,9 +8,22 @@ def _client() -> OpenRouterClient:
     return OpenRouterClient()
 
 
-def generate_next_tactic(goal_state: str, history: str) -> List[str]:
+def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dict[str, str]]] = None) -> List[str]:
+    # Формируем текст подсказок
+    hints_text = ""
+    if hints:
+        hints_list = "\n".join([f"- {h.get('name')}: {h.get('statement')}" for h in hints])
+        hints_text = f"\n\nREFERENCED THEOREMS (Use these exact names if applicable):\n{hints_list}"
+
     user_prompt = f"""
     We are proving a theorem in Lean 4.
+    
+    IMPORTANT RULES:
+    1. Use 'Int' for Integers, 'Nat' for Natural numbers.
+    2. Check the Goal State carefully.
+    3. If referenced theorems are provided, use their EXACT names.
+    {hints_text}
+
     Previous code:
     {history}
 
