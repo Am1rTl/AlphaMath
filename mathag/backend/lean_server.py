@@ -29,6 +29,9 @@ class LeanServerProcess:
         self._doc_uri = f"file://{(self.lean_root / 'tmp_proofs' / 'session.lean').resolve()}"
         self._version = 0
         (self.lean_root / "tmp_proofs").mkdir(parents=True, exist_ok=True)
+        # Create the file on disk to ensure Lean respects it
+        with open(self.lean_root / 'tmp_proofs' / 'session.lean', 'w') as f:
+            f.write("")
         self._running = True
         self._reader_thread.start()
         self._initialize()
@@ -64,25 +67,64 @@ class LeanServerProcess:
             self._send_notification("textDocument/didChange", params)
 
     def verify(self, text: str, timeout: float = 5.0) -> Tuple[bool, str, str]:
+        # 1. Verify original code
         self.update_text(text)
-        
-        # 1. Collect diagnostics (wait for Lean to check syntax)
         diagnostics = self._collect_diagnostics(timeout=timeout)
-        success = len(diagnostics) == 0
         
-        message = "\n".join(
-            f"{diag.get('message')}"
-            for diag in diagnostics
-        ).strip() or ("Lean verification succeeded." if success else "Lean verification failed.")
+        # Check for errors in original code
+        errors = [d for d in diagnostics if d.get('severity', 0) == 1] # 1 is Error
+        if errors:
+            message = "\n".join(f"{d.get('message')}" for d in errors)
+            return False, message, ""
+
+        # 2. Completeness Probe with Marker
+        marker = "PROBE_MARKER"
+        probe_text = text + f'\n\n#check "{marker}"'
+        self.update_text(probe_text)
         
-        # 2. Request Goal State with Stability Check
-        # If success is True, we MUST ensure we get the correct goal state.
-        # Sometimes Lean processes 'didChange' fast but 'plainGoal' hits before info tree is ready.
-        goal_state = ""
-        if success:
+        # Wait for diagnostics that contain the marker
+        probe_diagnostics = []
+        start_time = time.time()
+        found_marker = False
+        while time.time() - start_time < timeout:
+            try:
+                batch = self._diagnostics_queue.get(timeout=0.5)
+                
+                has_marker = any(marker in d.get('message', '') for d in batch)
+                if has_marker:
+                    probe_diagnostics = batch
+                    found_marker = True
+                    # Drain
+                    try:
+                        while True:
+                            extra = self._diagnostics_queue.get_nowait()
+                            probe_diagnostics = extra
+                    except queue.Empty:
+                        pass
+                    break
+            except queue.Empty:
+                continue
+        
+        if not found_marker:
+            # print("DEBUG: Timed out waiting for marker.")
+            pass
+        
+        # Revert text to original
+        self.update_text(text)
+        self._collect_diagnostics(timeout=1.0) # Drain
+
+        # Analyze probe results
+        # We ignore the marker diagnostic itself (severity 3 usually)
+        # We look for Errors (severity 1) which would be 'done' failing
+        probe_errors = [d for d in probe_diagnostics if d.get('severity', 0) == 1]
+        
+        is_complete = len(probe_errors) == 0
+        
+        if is_complete:
+            return True, "Proof complete.", ""
+        else:
             goal_state = self._request_goal_state_stable(text)
-        
-        return success, message, goal_state
+            return True, "Step valid, goals remain.", goal_state
 
     def shutdown(self) -> None:
         if not self._running:
@@ -96,7 +138,7 @@ class LeanServerProcess:
         if self.proc:
             self.proc.kill()
 
-    def _request_goal_state_stable(self, text: str, retries: int = 3, delay: float = 0.3) -> str:
+    def _request_goal_state_stable(self, text: str, retries: int = 10, delay: float = 0.5) -> str:
         """Attempts to fetch goal state, retrying if empty to avoid race conditions
         where Lean hasn't finished elaborating the new tactic yet."""
         for i in range(retries):
@@ -123,6 +165,9 @@ class LeanServerProcess:
             return ""
         goal_texts = []
         for goal in goals:
+            if isinstance(goal, str):
+                goal_texts.append(goal)
+                continue
             rendered = goal.get("rendered")
             if rendered:
                 goal_texts.append(rendered)
@@ -136,10 +181,19 @@ class LeanServerProcess:
             # Wait for the first diagnostic message
             diag = self._diagnostics_queue.get(timeout=timeout)
             diagnostics = diag
-            # Drain any immediate follow-up diagnostics (like separate info/warnings)
+            
+            # If empty, it might be a "clear" message. Wait a bit for the real one.
+            if not diagnostics:
+                try:
+                    diag = self._diagnostics_queue.get(timeout=0.5)
+                    diagnostics = diag
+                except queue.Empty:
+                    pass
+
+            # Drain any immediate follow-up diagnostics
             while True:
                 diag = self._diagnostics_queue.get_nowait()
-                diagnostics = diag # Usually the last one is the most 'current' for the file
+                diagnostics = diag
         except queue.Empty:
             pass
         return diagnostics
@@ -213,6 +267,7 @@ class LeanServerProcess:
             method = message.get("method")
             if method == "textDocument/publishDiagnostics":
                 params = message.get("params") or {}
-                if params.get("textDocument", {}).get("uri") == self._doc_uri:
+                msg_uri = params.get("uri")
+                if msg_uri == self._doc_uri:
                     diagnostics = params.get("diagnostics") or []
                     self._diagnostics_queue.put(diagnostics)

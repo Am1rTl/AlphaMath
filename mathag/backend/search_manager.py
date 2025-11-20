@@ -228,21 +228,13 @@ class SearchManager:
     def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))
         
-        # 1. Get current goal state (if root, it's the problem)
-        current_goal = node.goal_state
-        if not current_goal and node.depth == 0:
-             # Initial state: we need to get the goal from Lean for the problem statement?
-             # Or just assume the problem statement IS the goal description?
-             # Usually we need to 'start' the proof to get the goal.
-             # Let's assume for root, we might need to just use the problem text or 
-             # if we have a 'header' code.
-             # For now, let's use the node details as the goal description if goal_state is empty.
-             current_goal = node.details
-
+        # 1. Get context (history code)
+        # In current architecture, node.lean_code contains the full history up to this point
+        context_code = node.lean_code
+        
         # 2. Generate tactics
-        history = node.lean_code
         try:
-            tactics = generate_next_tactic(current_goal, history)
+            tactics = generate_next_tactic(node.goal_state or node.details, context_code)
         except Exception as exc:
             session.logs.append(_log_entry(f"Tactic generation failed: {exc}", "error"))
             node.status = "failed"
@@ -253,27 +245,29 @@ class SearchManager:
             return
 
         # 3. Verify each tactic
-        valid_children = 0
+        created_children = False
         for tactic in tactics:
-            # Clean up tactic
             tactic = tactic.strip()
             if not tactic:
                 continue
             
-            new_code = f"{history}\n{tactic}".strip()
-            success, msg, new_goal_state = session.lean.verify(new_code)
+            # Construct full code for verification
+            full_code = f"{context_code}\n{tactic}".strip()
+            success, msg, new_goal_state = session.lean.verify(full_code)
             
             if success:
-                # Create child node
-                child_status = "verified" if not new_goal_state.strip() else "pending"
+                created_children = True
+                # If no goals left -> Verified (Victory)
+                # If goals remain -> Pending (Intermediate step)
+                is_complete = not new_goal_state.strip()
+                child_status = "verified" if is_complete else "pending"
                 
-                # Score the tactic/state
-                # We can use score_tactic_llm or evaluate_goal_llm
-                # Let's use evaluate_goal_llm for the new state
+                # Score the new state
                 score = 0.5
-                if child_status == "verified":
+                if is_complete:
                     score = 1.0
                 else:
+                    # Only evaluate if not complete
                     score = evaluate_goal_llm(session.problem, new_goal_state)
 
                 child = SearchNode(
@@ -281,28 +275,26 @@ class SearchManager:
                     parent_id=node.id,
                     depth=node.depth + 1,
                     name=tactic[:20] + "...",
-                    details=tactic,
+                    details=new_goal_state if not is_complete else "Q.E.D.",
                     status=child_status,
-                    probability=score,
-                    lean_code=new_code,
+                    probability=node.probability * 0.9, # Decay
+                    lean_code=full_code,
                     goal_state=new_goal_state,
-                    value=score # Initial value
+                    value=score
                 )
                 session.nodes[child.id] = child
                 node.children.append(child.id)
-                valid_children += 1
                 
-                if child_status == "verified":
-                    session.logs.append(_log_entry(f"Verified step: {tactic}", "success"))
-            else:
-                # Tactic failed to apply
-                pass
-        
-        if valid_children > 0:
+                session.logs.append(_log_entry(f"   -> Created child {child.id} | Status: {child_status} | Tactic: {tactic}", "info"))
+                
+                if is_complete:
+                    session.logs.append(_log_entry(f"Verified proof path found!", "success"))
+
+        # 4. Update PARENT status
+        if created_children:
             node.status = "expanded"
         else:
             node.status = "failed"
-
 
 
     def _select_node(self, session: SearchSession) -> Optional[SearchNode]:

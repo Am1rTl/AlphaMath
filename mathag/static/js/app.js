@@ -4,6 +4,7 @@ const NodeStatus = {
   VERIFIED: "VERIFIED",
   FAILED: "FAILED",
   PARTIAL: "PARTIAL",
+  EXPANDED: "EXPANDED",
 };
 
 const API_BASE_URL = "/api";
@@ -180,6 +181,8 @@ const renderTree = () => {
           return "#eab308";
         case NodeStatus.PARTIAL:
           return "#6366f1";
+        case NodeStatus.EXPANDED:
+          return "#3b82f6"; // Blue
         default:
           return "#1e293b";
       }
