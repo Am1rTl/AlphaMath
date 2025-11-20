@@ -66,13 +66,34 @@ class LeanServerProcess:
             }
             self._send_notification("textDocument/didChange", params)
 
+    def _clear_diagnostics_queue(self):
+        """Drain any stale diagnostics to prevent race conditions."""
+        try:
+            while True:
+                self._diagnostics_queue.get_nowait()
+        except queue.Empty:
+            pass
+
     def verify(self, text: str, timeout: float = 5.0) -> Tuple[bool, str, str]:
+        # [FIX 1] Race Condition: Clear queue from old messages
+        # (e.g., from didOpen or previous checks) before starting new verification.
+        self._clear_diagnostics_queue()
+
         # 1. Verify original code
         self.update_text(text)
         diagnostics = self._collect_diagnostics(timeout=timeout)
         
         # Check for errors in original code
-        errors = [d for d in diagnostics if d.get('severity', 0) == 1] # 1 is Error
+        # [FIX 2] Logic Error: Filter out "unsolved goals" error
+        errors = []
+        for d in diagnostics:
+            if d.get('severity', 0) == 1:  # 1 is Error
+                msg = d.get('message', '').lower()
+                # Lean 4 reports an error if there are unsolved goals.
+                # For us this is not a fatal error, just a "pending" status.
+                if "unsolved goals" not in msg:
+                    errors.append(d)
+
         if errors:
             message = "\n".join(f"{d.get('message')}" for d in errors)
             return False, message, ""
@@ -80,6 +101,9 @@ class LeanServerProcess:
         # 2. Completeness Probe with Marker
         marker = "PROBE_MARKER"
         probe_text = text + f'\n\n#check "{marker}"'
+        
+        # Clear queue before sending probe to avoid catching "echo" from step 1
+        self._clear_diagnostics_queue()
         self.update_text(probe_text)
         
         # Wait for diagnostics that contain the marker
@@ -94,28 +118,23 @@ class LeanServerProcess:
                 if has_marker:
                     probe_diagnostics = batch
                     found_marker = True
-                    # Drain
-                    try:
-                        while True:
-                            extra = self._diagnostics_queue.get_nowait()
-                            probe_diagnostics = extra
-                    except queue.Empty:
-                        pass
+                    # Drain remaining
+                    self._clear_diagnostics_queue()
                     break
             except queue.Empty:
                 continue
         
-        if not found_marker:
-            # print("DEBUG: Timed out waiting for marker.")
-            pass
-        
         # Revert text to original
         self.update_text(text)
-        self._collect_diagnostics(timeout=1.0) # Drain
+        self._collect_diagnostics(timeout=1.0)  # Drain
+
+        if not found_marker:
+            # If marker not found, possibly timed out or Lean failed
+            return False, "Server timed out or failed to process probe.", ""
 
         # Analyze probe results
-        # We ignore the marker diagnostic itself (severity 3 usually)
-        # We look for Errors (severity 1) which would be 'done' failing
+        # Here "unsolved goals" will be present if the proof is not finished,
+        # and this will correctly set is_complete to False.
         probe_errors = [d for d in probe_diagnostics if d.get('severity', 0) == 1]
         
         is_complete = len(probe_errors) == 0
@@ -123,6 +142,7 @@ class LeanServerProcess:
         if is_complete:
             return True, "Proof complete.", ""
         else:
+            # Here too there's protection from race condition inside _request_goal_state_stable
             goal_state = self._request_goal_state_stable(text)
             return True, "Step valid, goals remain.", goal_state
 
