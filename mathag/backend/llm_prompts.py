@@ -268,3 +268,42 @@ def evaluate_goal_llm(problem: str, goal_state: str) -> float:
         return float(response.get("score", 0.5))
     except (TypeError, ValueError):
         return 0.5
+
+
+def formalize_problem_statement(problem: str) -> List[str]:
+    """
+    Converts a natural language problem into a Lean 4 theorem header.
+    Example: "Prove 1+1=2" -> ["theorem simple_math : 1 + 1 = 2 := by"]
+    """
+    user_prompt = f"""
+    You are a Lean 4 expert.
+    Translate the following natural language mathematical problem into a formal Lean 4 theorem statement.
+    
+    Problem:
+    {problem}
+
+    Output 3 options for the theorem header.
+    Crucial rules:
+    1. Start with 'theorem' or 'example'.
+    2. End exactly with ':= by'.
+    3. Do NOT write the proof body.
+    4. Respond ONLY with valid JSON:
+    {{
+      "theorems": [
+        "theorem solve_this ... := by",
+        "example ... := by"
+      ]
+    }}
+    """
+
+    response = _client().chat_json(
+        [
+            {
+                "role": "system",
+                "content": "You translate math problems into Lean 4 theorem headers.",
+            },
+            {"role": "user", "content": user_prompt},
+        ]
+    )
+    return response.get("theorems") or []
+

@@ -20,6 +20,7 @@ from llm_prompts import (
     generate_refinements_llm,
     generate_strategies_llm,
     generate_next_tactic,
+    formalize_problem_statement,
     score_tactic_llm,
     evaluate_goal_llm,
     repair_llm,
@@ -228,56 +229,68 @@ class SearchManager:
     def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))
         
-        # 1. Get context (history code)
-        # In current architecture, node.lean_code contains the full history up to this point
         context_code = node.lean_code
-        
-        # 2. Generate tactics
-        try:
-            tactics = generate_next_tactic(node.goal_state or node.details, context_code)
-        except Exception as exc:
-            session.logs.append(_log_entry(f"Tactic generation failed: {exc}", "error"))
+        is_root_formalization = False
+
+        # If there's no code yet (root node with problem text), we need to generate theorem first
+        if not context_code.strip():
+            is_root_formalization = True
+            try:
+                # Generate theorem headers (theorem ... := by)
+                candidates = formalize_problem_statement(node.details)
+            except Exception as exc:
+                session.logs.append(_log_entry(f"Formalization failed: {exc}", "error"))
+                node.status = "failed"
+                return
+        else:
+            # Normal mode: generate tactics for existing code
+            try:
+                candidates = generate_next_tactic(node.goal_state or node.details, context_code)
+            except Exception as exc:
+                session.logs.append(_log_entry(f"Tactic generation failed: {exc}", "error"))
+                node.status = "failed"
+                return
+
+        if not candidates:
             node.status = "failed"
             return
 
-        if not tactics:
-            node.status = "failed"
-            return
-
-        # 3. Verify each tactic
+        # 3. Verify each candidate (theorem header OR tactic)
         created_children = False
-        for tactic in tactics:
-            tactic = tactic.strip()
-            if not tactic:
+        for candidate in candidates:
+            candidate = candidate.strip()
+            if not candidate:
                 continue
             
-            # Construct full code for verification
-            full_code = f"{context_code}\n{tactic}".strip()
+            # If formalization, code = only header. If tactic, code = context + tactic.
+            if is_root_formalization:
+                full_code = candidate
+            else:
+                full_code = f"{context_code}\n{candidate}".strip()
+
             success, msg, new_goal_state = session.lean.verify(full_code)
             
+            # Note: for header "theorem ... := by" Lean will return success (with unsolved goals error, which we now ignore)
             if success:
                 created_children = True
-                # If no goals left -> Verified (Victory)
-                # If goals remain -> Pending (Intermediate step)
                 is_complete = not new_goal_state.strip()
                 child_status = "verified" if is_complete else "pending"
                 
-                # Score the new state
-                score = 0.5
-                if is_complete:
+                # For root step give high score if it compiled
+                score = 1.0 if is_root_formalization else evaluate_goal_llm(session.problem, new_goal_state)
+                if is_complete: 
                     score = 1.0
-                else:
-                    # Only evaluate if not complete
-                    score = evaluate_goal_llm(session.problem, new_goal_state)
+
+                child_name = candidate[:30] + "..." if len(candidate) > 30 else candidate
 
                 child = SearchNode(
                     id=_node_id(),
                     parent_id=node.id,
                     depth=node.depth + 1,
-                    name=tactic[:20] + "...",
+                    name=child_name,
                     details=new_goal_state if not is_complete else "Q.E.D.",
                     status=child_status,
-                    probability=node.probability * 0.9, # Decay
+                    probability=node.probability * (0.95 if is_root_formalization else 0.9), 
                     lean_code=full_code,
                     goal_state=new_goal_state,
                     value=score
@@ -285,7 +298,8 @@ class SearchManager:
                 session.nodes[child.id] = child
                 node.children.append(child.id)
                 
-                session.logs.append(_log_entry(f"   -> Created child {child.id} | Status: {child_status} | Tactic: {tactic}", "info"))
+                step_type = "Theorem Formalization" if is_root_formalization else "Tactic"
+                session.logs.append(_log_entry(f"   -> New {step_type}: {child_name} | Status: {child_status}", "info"))
                 
                 if is_complete:
                     session.logs.append(_log_entry(f"Verified proof path found!", "success"))
@@ -295,6 +309,8 @@ class SearchManager:
             node.status = "expanded"
         else:
             node.status = "failed"
+            if is_root_formalization:
+                session.logs.append(_log_entry("Could not compile any theorem formalization options.", "error"))
 
 
     def _select_node(self, session: SearchSession) -> Optional[SearchNode]:
