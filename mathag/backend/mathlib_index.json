@@ -4,6 +4,18 @@
     "statement": "For natural numbers a, b, c with c > 0, a * c = b * c → a = b. Helpful when proving divisibility facts."
   },
   {
+    "name": "Int.even_pow",
+    "statement": "Even (n ^ k) ↔ Even n ∨ k = 0. Key lemma for integer powers parity."
+  },
+  {
+    "name": "Int.even_mul",
+    "statement": "Even (m * n) ↔ Even m ∨ Even n. Product is even if at least one factor is even."
+  },
+  {
+    "name": "Int.odd_mul",
+    "statement": "Odd (m * n) ↔ Odd m ∧ Odd n. Product is odd iff both factors are odd."
+  },
+  {
     "name": "Int.emod_eq_of_lt",
     "statement": "Describes parity by splitting integers into even and odd cases using modulus." 
   },

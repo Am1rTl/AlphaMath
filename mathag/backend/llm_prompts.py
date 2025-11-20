@@ -16,14 +16,21 @@ def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dic
         hints_text = f"\n\nREFERENCED THEOREMS (Use these exact names if applicable):\n{hints_list}"
 
     user_prompt = f"""
-    We are proving a theorem in Lean 4.
+    We are proving a theorem in Lean 4 (Mathlib4).
     
     IMPORTANT RULES & SYNTAX:
-    1. Use 'Int' for Integers, 'Nat' for Natural numbers.
-    2. Parity: Use 'Even n' and 'Odd n'. NEVER use 'n.even', 'n even', or 'n.is_even'.
-    3. Modular arithmetic: Use 'n % 2 = 0' or 'n % 2 = 1' if Even/Odd predicates are not enough.
-    4. Check the Goal State carefully.
-    5. If referenced theorems are provided, use their EXACT names.
+    1. **Lean 4 Only**: Do NOT use Lean 3 syntax (e.g., avoid 'begin...end', use 'by').
+    2. Use 'Int' for Integers, 'Nat' for Natural numbers.
+    3. **Parity**: Use 'Even n' and 'Odd n'. NEVER use 'n.even', 'n even', or 'n.is_even'.
+    4. **Modular arithmetic**: Use 'n % 2 = 0' or 'n % 2 = 1' if Even/Odd predicates are not enough.
+    5. Check the Goal State carefully.
+    6. If referenced theorems are provided, use their EXACT names.
+    
+    STRATEGY TIPS:
+    - For simple arithmetic or algebra equality, try tactics: "ring", "linarith", or "simp".
+    - For Integers (Int): Induction works differently than Nat. Avoid "induction n" unless you handle 'ofNat' and 'negSucc'. Use "cases n" or "intro" mostly.
+    - Do NOT guess theorem names (like Int.pow_two). Instead, unfold definitions: "unfold Even at *", or use "simp [Even]".
+    - Avoid "split" tactic unless the goal has if/else or match expressions.
     {hints_text}
 
     Previous code:
@@ -34,7 +41,7 @@ def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dic
 
     Generate 3 options for the NEXT tactic (only one line of code) that will advance the proof.
     Do not try to close the entire proof immediately if it is difficult.
-    Examples of tactics: "intro h", "apply Nat.add_comm", "induction n with d hd", "unfold Even at *".
+    Examples of tactics: "intro h", "unfold Even at *", "cases n", "ring", "simp [Even]".
     Respond ONLY with valid JSON using the schema:
     {{
       "tactics": [
@@ -49,7 +56,7 @@ def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dic
         [
             {
                 "role": "system",
-                "content": "You are a Lean 4 tactic generator. You output only valid JSON.",
+                "content": "You are a Lean 4 (Mathlib4) expert and tactic generator. You MUST write strictly in Lean 4 syntax. Do NOT use Lean 3 syntax or theorems. You output only valid JSON.",
             },
             {"role": "user", "content": user_prompt},
         ]
@@ -142,7 +149,7 @@ def formalize_llm(problem: str, tactic: str, context: str = "") -> Dict[str, str
         [
             {
                 "role": "system",
-                "content": "You translate sub-goals into Lean 4 proofs.",
+                "content": "You are a Lean 4 expert. You translate sub-goals into strict Lean 4 proofs (Mathlib4). Do NOT use Lean 3 syntax.",
             },
             {"role": "user", "content": user_prompt},
         ]
@@ -185,7 +192,7 @@ def repair_llm(
         [
             {
                 "role": "system",
-                "content": "You are a Lean 4 programming assistant focused on repairing proofs.",
+                "content": "You are a Lean 4 programming assistant focused on repairing proofs. You write only valid Lean 4 code. Do NOT use Lean 3 syntax.",
             },
             {"role": "user", "content": user_prompt},
         ]
@@ -324,7 +331,7 @@ def formalize_problem_statement(problem: str) -> List[str]:
         [
             {
                 "role": "system",
-                "content": "You translate math problems into Lean 4 theorem headers.",
+                "content": "You translate math problems into Lean 4 (Mathlib4) theorem headers. STRICTLY Lean 4 syntax. Do NOT use Lean 3.",
             },
             {"role": "user", "content": user_prompt},
         ]
