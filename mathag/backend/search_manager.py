@@ -262,13 +262,16 @@ class SearchManager:
             if not candidate:
                 continue
             
-            # If formalization, code = only header. If tactic, code = context + tactic.
+            # [FIX] Add Mathlib import for root formalization
+            # Without this, Lean won't recognize types like Even, Int, Prime, etc.
             if is_root_formalization:
-                full_code = candidate
+                full_code = f"import Mathlib\n\n{candidate}"
             else:
                 full_code = f"{context_code}\n{candidate}".strip()
 
-            success, msg, new_goal_state = session.lean.verify(full_code)
+            # Increase timeout for root formalization (Mathlib import takes time)
+            verify_timeout = 15.0 if is_root_formalization else 5.0
+            success, msg, new_goal_state = session.lean.verify(full_code, timeout=verify_timeout)
             
             # Note: for header "theorem ... := by" Lean will return success (with unsolved goals error, which we now ignore)
             if success:
@@ -298,8 +301,8 @@ class SearchManager:
                 session.nodes[child.id] = child
                 node.children.append(child.id)
                 
-                step_type = "Theorem Formalization" if is_root_formalization else "Tactic"
-                session.logs.append(_log_entry(f"   -> New {step_type}: {child_name} | Status: {child_status}", "info"))
+                step_type = "Formalization" if is_root_formalization else "Tactic"
+                session.logs.append(_log_entry(f"   -> {step_type}: {child_name} | OK", "info"))
                 
                 if is_complete:
                     session.logs.append(_log_entry(f"Verified proof path found!", "success"))
@@ -310,7 +313,7 @@ class SearchManager:
         else:
             node.status = "failed"
             if is_root_formalization:
-                session.logs.append(_log_entry("Could not compile any theorem formalization options.", "error"))
+                session.logs.append(_log_entry("Failed to compile theorem header. Likely import or syntax error.", "error"))
 
 
     def _select_node(self, session: SearchSession) -> Optional[SearchNode]:
