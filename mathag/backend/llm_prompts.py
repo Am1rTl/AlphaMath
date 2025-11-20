@@ -18,10 +18,12 @@ def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dic
     user_prompt = f"""
     We are proving a theorem in Lean 4.
     
-    IMPORTANT RULES:
+    IMPORTANT RULES & SYNTAX:
     1. Use 'Int' for Integers, 'Nat' for Natural numbers.
-    2. Check the Goal State carefully.
-    3. If referenced theorems are provided, use their EXACT names.
+    2. Parity: Use 'Even n' and 'Odd n'. NEVER use 'n.even', 'n even', or 'n.is_even'.
+    3. Modular arithmetic: Use 'n % 2 = 0' or 'n % 2 = 1' if Even/Odd predicates are not enough.
+    4. Check the Goal State carefully.
+    5. If referenced theorems are provided, use their EXACT names.
     {hints_text}
 
     Previous code:
@@ -32,7 +34,7 @@ def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dic
 
     Generate 3 options for the NEXT tactic (only one line of code) that will advance the proof.
     Do not try to close the entire proof immediately if it is difficult.
-    Examples of tactics: "intro h", "apply Nat.add_comm", "induction n with d hd".
+    Examples of tactics: "intro h", "apply Nat.add_comm", "induction n with d hd", "unfold Even at *".
     Respond ONLY with valid JSON using the schema:
     {{
       "tactics": [
@@ -296,6 +298,15 @@ def formalize_problem_statement(problem: str) -> List[str]:
     {problem}
 
     Output 3 options for the theorem header.
+    
+    IMPORTANT SYNTAX CHEATSHEET:
+    1. For "n is even", use the predicate: Even n
+       (DO NOT use: n.even, n.is_even, or n even)
+    2. For "n is odd", use the predicate: Odd n
+    3. For integers use type ℤ (entered as \\Z) or Int.
+    4. For natural numbers use type ℕ (entered as \\N) or Nat.
+    5. Example: "if n^2 is even then n is even" -> "theorem solve_this (n : Int) (h : Even (n^2)) : Even n := by"
+
     Crucial rules:
     1. Start with 'theorem' or 'example'.
     2. End exactly with ':= by'.
