@@ -62,21 +62,22 @@ def generate_next_tactic(
     3. **Parity**: Use 'Even n' and 'Odd n'. NEVER use 'n.even', 'n even', or 'n.is_even'.
     4. **Modular arithmetic**: Use 'n % 2 = 0' or 'n % 2 = 1' if Even/Odd predicates are not enough.
     5. Check the Goal State carefully.
-    6. If referenced theorems are provided, use their EXACT names.
-    7. **Never output '...' or placeholders**. Write complete, valid Lean code.
+    6. **Never output '...' or placeholders**. Write complete, valid Lean code.
     
+    CRITICAL: NAMESPACE HANDLING
+    - Mathlib4 puts theorems in namespaces like 'Int' or 'Nat'.
+    - If the goal uses Integers (ℤ or Int) and the hint is 'even_or_odd', YOU MUST WRITE 'Int.even_or_odd'.
+    - If the goal uses Naturals (ℕ or Nat), WRITE 'Nat.even_or_odd'.
+    - If a hint fails with "unknown identifier", try prefixing 'Int.', 'Nat.', or 'Mathlib.Data.Int.'.
+
     STRATEGY TIPS:
-    - PRIORITY 1: CHECK RAG HINTS.
-      * If the hint is an equivalence (↔), use "rw [HintName] at h" or "rw [HintName]".
-      * If the hint is an implication (→), use "apply HintName".
-      * Example: To use 'Int.even_pow' (which is n^k is even ↔ n is even), WRITE: "rw [Int.even_pow] at h".
+    - PRIORITY 1: CHECK RAG HINTS with Namespaces.
+      * Example: Hint 'odd_iff_not_even' for Int -> Use "rw [Int.odd_iff_not_even] at h".
     - Avoid "cases n" on Integers unless absolutely necessary. It creates complex subgoals ('ofNat', 'negSucc') that are hard to manage.
-    - If you use "contrapose!", check the new goal carefully. Variables might move into the goal statement.
+    - If you use "contrapose!", check the new goal carefully.
     - For simple arithmetic or algebra equality, try tactics: "ring", "linarith", or "simp".
     - For Integers (Int): Induction works differently than Nat. Avoid "induction n" unless you handle 'ofNat' and 'negSucc'. Use "intro" mostly.
-    - Do NOT guess theorem names (like Int.pow_two). Instead, unfold definitions: "unfold Even at *", or use "simp [Even]".
-    - Avoid "split" tactic unless the goal has if/else or match expressions.
-    - **Variable renaming**: When using cases or induction, be careful with variable names. Look at the Goal State to see generated names (like n✝). You may need to rename them using "rename_i".
+    - Do NOT guess theorem names. Unfold definitions: "unfold Even at *", or use "simp [Even]".
     - **Check goal type**: If the goal is "Even n" (not an implication), do NOT use "intro". Only use "intro" when the goal is an implication (→) or universal quantifier (∀).
     {hints_text}
 
@@ -87,8 +88,6 @@ def generate_next_tactic(
     {goal_state}
 
     Generate 3 options for the NEXT tactic (only one line of code) that will advance the proof.
-    Do not try to close the entire proof immediately if it is difficult.
-    Examples of tactics: "intro h", "unfold Even at *", "cases n", "ring", "simp [Even]".
     Respond ONLY with valid JSON using the schema:
     {{
       "tactics": [
