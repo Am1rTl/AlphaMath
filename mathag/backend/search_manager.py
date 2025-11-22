@@ -25,6 +25,7 @@ from llm_prompts import (
     evaluate_goal_llm,
     repair_llm,
     summarize_llm,
+    explain_proof_to_human,
 )
 
 MAX_REPAIR_ATTEMPTS = 2
@@ -332,7 +333,20 @@ class SearchManager:
                 
                 if is_complete:
                     session.logs.append(_log_entry(f"Verified proof path found!", "success"))
-                    session.final_answer = child.lean_code
+                    session.logs.append(_log_entry(f"Generating human-readable explanation...", "system"))
+                    
+                    # [NEW] Генерируем красивый ответ с объяснением
+                    try:
+                        # Передаем исходную задачу (session.problem) и код (child.lean_code)
+                        final_text = explain_proof_to_human(session.problem, child.lean_code)
+                        session.final_answer = final_text
+                    except Exception as e:
+                        # Если вдруг сломалось, отдаем хотя бы код
+                        if self.logger:
+                            self.logger.error(f"Explanation failed: {e}")
+                        session.final_answer = child.lean_code
+                    
+                    # Мгновенная остановка
                     session.status = "completed"
                     session.stop_event.set()
                     return

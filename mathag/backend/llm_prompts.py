@@ -347,3 +347,35 @@ def formalize_problem_statement(problem: str) -> List[str]:
     )
     return response.get("theorems") or []
 
+
+def explain_proof_to_human(problem: str, lean_code: str) -> str:
+    """
+    Генерирует человекочитаемое объяснение найденного доказательства.
+    """
+    user_prompt = f"""
+You are a helpful math tutor. We have successfully proved a theorem in Lean 4.
+
+Original Problem:
+{problem}
+
+Final Lean 4 Code:
+{lean_code}
+
+Please provide a response in the following format:
+1. **Explanation**: A brief, clear English summary of the proof strategy (2-3 sentences). Explain *why* this works (e.g. "We used proof by contradiction..." or "We applied the theorem Int.even_pow...").
+2. **Code**: The provided Lean code inside a markdown block.
+
+Do NOT output JSON. Output valid Markdown text.
+"""
+
+    # Используем обычный chat (не chat_json), так как нам нужен текст
+    response = _client().chat(
+        [
+            {
+                "role": "system",
+                "content": "You explain mathematical proofs clearly.",
+            },
+            {"role": "user", "content": user_prompt},
+        ]
+    )
+    return response
