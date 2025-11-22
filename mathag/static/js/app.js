@@ -406,11 +406,22 @@ const loadHistory = async () => {
 };
 
 const renderHistory = (items) => {
+  // SVG иконка мусорки
+  const trashIcon = `
+    <svg viewBox="0 0 24 24">
+      <path d="M3 6h18v2H3V6zm2 2h14v14H5V8zm5 2v10h2V10h-2zm4 0v10h2V10h-2zM9 4h6v2H9V4z"/>
+    </svg>
+  `;
+
   elements.historyList.innerHTML = items.map(item => `
     <div class="history-item ${item.id === currentSessionId ? 'active' : ''}" onclick="loadSession('${item.id}')">
       <span class="history-date">${item.date}</span>
       <div class="history-problem">${item.problem}</div>
       <span class="history-status" style="color: ${getStatusColor(item.status)}">${item.status}</span>
+      
+      <button class="delete-btn" title="Delete Session" onclick="deleteSession(event, '${item.id}')">
+        ${trashIcon}
+      </button>
     </div>
   `).join("");
 };
@@ -438,6 +449,48 @@ window.loadSession = (sessionId) => {
   // Start polling for selected session
   pollHandle = setInterval(pollSession, 2000);
   pollSession(); // Load immediately
+};
+
+window.deleteSession = async (event, sessionId) => {
+  // Останавливаем всплытие события, чтобы не сработал клик по самому элементу (который загружает сессию)
+  event.stopPropagation();
+
+  if (!confirm("Are you sure you want to delete this session?")) {
+    return;
+  }
+
+  try {
+    await fetchJson(`/session/${sessionId}`, {
+      method: "DELETE"
+    });
+
+    // Если удалили текущую активную сессию, сбрасываем UI
+    if (currentSessionId === sessionId) {
+      currentSessionId = null;
+      logs = [];
+      treeData = {
+        id: "root",
+        name: "Problem Statement",
+        status: NodeStatus.PENDING,
+        details: "Waiting for problem input...",
+        children: [],
+      };
+      if (pollHandle) clearInterval(pollHandle);
+      setFinalAnswer(defaultFinalAnswer);
+      renderLogs();
+      refreshTree();
+      updateIndicators();
+      elements.solveButton.disabled = false;
+      elements.solveButton.textContent = "PROVE";
+    }
+
+    // Перезагружаем список истории
+    loadHistory();
+
+  } catch (error) {
+    console.error("Failed to delete session:", error);
+    alert("Could not delete session.");
+  }
 };
 
 elements.menuBtn.addEventListener("click", () => {

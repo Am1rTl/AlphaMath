@@ -155,6 +155,14 @@ def get_history():
     return jsonify(search_manager.get_all_sessions_summary())
 
 
+@app.route("/api/session/<session_id>", methods=["DELETE"])
+def delete_session_endpoint(session_id: str):
+    success = search_manager.delete_session(session_id)
+    if success:
+        return jsonify({"status": "deleted"})
+    return jsonify({"error": "Failed to delete session"}), 500
+
+
 # Legacy endpoints
 @app.route("/api/strategies", methods=["POST"])
 def legacy_strategies():

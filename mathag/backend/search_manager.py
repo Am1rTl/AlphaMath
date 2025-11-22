@@ -186,6 +186,26 @@ class SearchManager:
                 for r in cursor.fetchall()
             ]
 
+    def delete_session(self, session_id: str) -> bool:
+        """Delete a session from DB and memory"""
+        # 1. Удаляем из памяти, если она активна
+        if session_id in self.sessions:
+            # Если поток еще бежит, можно попробовать остановить (опционально)
+            session = self.sessions[session_id]
+            session.stop_event.set()
+            del self.sessions[session_id]
+
+        # 2. Удаляем из базы данных
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                conn.commit()
+            return True
+        except Exception as e:
+            if self.logger:
+                self.logger.error(f"Failed to delete session {session_id}: {e}")
+            return False
+
     def _load_search_index(self):
         try:
             if self.index_path.exists():
