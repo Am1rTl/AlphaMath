@@ -288,7 +288,7 @@ class SearchManager:
                 storage_code = verification_code
 
             # [FIX] Увеличиваем таймаут до 60 секунд для импорта Mathlib
-            verify_timeout = 60.0 if is_root_formalization else 15.0
+            verify_timeout = 90.0 if is_root_formalization else 60.0
             
             # Проверяем verification_code, но сохраняем storage_code
             success, msg, new_goal_state = session.lean.verify(verification_code, timeout=verify_timeout)
