@@ -3,6 +3,7 @@ import time
 import uuid
 import sqlite3
 import json
+import re
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 import math
@@ -29,6 +30,8 @@ from llm_prompts import (
     repair_llm,
     summarize_llm,
     explain_proof_to_human,
+    generate_proof_plan,
+    select_premises_llm,
 )
 
 MAX_REPAIR_ATTEMPTS = 2
@@ -62,6 +65,7 @@ class SearchNode:
     visits: int = 0
     value: float = 0.0
     state_value: float = 0.0
+    sketch: str = ""
 
 
 @dataclass
@@ -193,7 +197,7 @@ class SearchManager:
                 ]
                 if corpus and SentenceTransformer:
                     self.embedding_model = SentenceTransformer(
-                        "sentence-transformers/paraphrase-MiniLM-L6-v2"
+                        "sentence-transformers/all-mpnet-base-v2"
                     )
                     embeddings = self.embedding_model.encode(
                         corpus, convert_to_numpy=True, normalize_embeddings=True
@@ -207,26 +211,33 @@ class SearchManager:
         except Exception as exc:
             print(f"[RAG] Initialization error: {exc}")
 
-    def _retrieve_hints(self, query: str, top_k: int = 3) -> List[Dict[str, str]]:
+    def _retrieve_hints(self, query: str, goal_state: str = "", problem_context: str = "", top_k: int = 3) -> List[Dict[str, str]]:
         if not query:
             return []
+            
+        # 1. ЭТАП RETRIEVAL (Векторный поиск)
+        # Ищем с запасом (например, топ-20), чтобы захватить неочевидные связи
+        initial_candidates = []
+        retrieve_k = 20 
+        
         if self.embedding_model and self.embedding_matrix is not None:
             try:
                 query_vec = self.embedding_model.encode(
                     [query], convert_to_numpy=True, normalize_embeddings=True
                 )[0]
                 scores = np.dot(self.embedding_matrix, query_vec)
-                top_indices = np.argsort(scores)[::-1][:top_k]
-                hints = []
+                top_indices = np.argsort(scores)[::-1][:retrieve_k]
+                
                 for idx in top_indices:
-                    if scores[idx] > 0.2:
-                        hints.append(self.mathlib_docs[idx])
-                return hints
+                    # Фильтруем совсем мусор
+                    if scores[idx] > 0.15:
+                        initial_candidates.append(self.mathlib_docs[idx])
             except Exception as exc:
                 print(f"[RAG] Retrieval error: {exc}")
-                return []
-        elif self.mathlib_docs:
-            # fallback simple keyword search
+        
+        # Если векторов нет, используем старый текстовый поиск как фоллбэк
+        if not initial_candidates:
+            # Fallback: simple keyword search
             tokens = query.lower().split()
             scored = []
             for doc in self.mathlib_docs:
@@ -234,8 +245,21 @@ class SearchManager:
                 score = sum(1 for tok in tokens if tok in text)
                 scored.append((score, doc))
             scored.sort(key=lambda x: x[0], reverse=True)
-            return [doc for score, doc in scored[:top_k] if score > 0]
-        return []
+            initial_candidates = [doc for score, doc in scored[:20] if score > 0]
+
+        # 2. ЭТАП PREMISE SELECTION (Умный отбор через LLM)
+        # Если у нас есть кандидаты и контекст (цель), просим LLM выбрать лучших
+        if initial_candidates and goal_state:
+            try:
+                # Передаем задачу и цель, чтобы модель поняла контекст
+                final_hints = select_premises_llm(problem_context, goal_state, initial_candidates)
+                # Если LLM ничего не выбрала (бывает), берем топ-3 по векторам
+                return final_hints[:top_k] if final_hints else initial_candidates[:top_k]
+            except Exception as e:
+                print(f"[RAG] LLM Selection failed: {e}")
+                return initial_candidates[:top_k]
+        
+        return initial_candidates[:top_k]
 
     def create_session(self, problem: str, beam_width: int = 3) -> SearchSession:
         session_id = uuid.uuid4().hex
@@ -365,17 +389,41 @@ class SearchManager:
                 # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
                 # Используем цель как поисковый запрос
                 query = node.goal_state.replace('\n', ' ').strip() or node.details
-                retrieved_hints = self._retrieve_hints(query, top_k=3)
+                retrieved_hints = self._retrieve_hints(
+                    query, 
+                    goal_state=node.goal_state, 
+                    problem_context=session.problem,
+                    top_k=3
+                )
                 
                 if retrieved_hints:
                     hint_names = [h.get('name', 'unknown') for h in retrieved_hints]
                     session.logs.append(_log_entry(f"   [RAG] Found hints: {hint_names}", "info"))
 
+                # Наследуем план от родителя, если его нет у текущего узла
+                current_plan = node.sketch
+                if not current_plan and node.parent_id:
+                    parent = session.nodes.get(node.parent_id)
+                    if parent:
+                        current_plan = parent.sketch
+
+                # Если плана всё еще нет (это значит, мы только что формализовали теорему и это первый шаг доказательства),
+                # давайте сгенерируем его сейчас!
+                if not current_plan:
+                    session.logs.append(_log_entry("Generating high-level proof sketch...", "system"))
+                    try:
+                        current_plan = generate_proof_plan(session.problem, context_code)
+                        node.sketch = current_plan # Сохраняем в текущий узел
+                        session.logs.append(_log_entry(f"Proof Sketch: {current_plan[:100]}...", "info"))
+                    except Exception as e:
+                        session.logs.append(_log_entry(f"Sketch generation failed: {e}", "warning"))
+
                 # Передаем найденные подсказки в LLM
                 candidates = generate_next_tactic(
                     node.goal_state or node.details, 
                     context_code,
-                    hints=retrieved_hints
+                    hints=retrieved_hints,
+                    plan=current_plan
                 )
             except Exception as exc:
                 session.logs.append(_log_entry(f"Tactic generation failed: {exc}", "error"))
@@ -441,7 +489,8 @@ class SearchManager:
                     probability=node.probability * (0.95 if is_root_formalization else 0.9), 
                     lean_code=storage_code,  # Сохраняем код БЕЗ skip
                     goal_state=new_goal_state,
-                    value=score
+                    value=score,
+                    sketch=node.sketch
                 )
                 session.nodes[child.id] = child
                 node.children.append(child.id)

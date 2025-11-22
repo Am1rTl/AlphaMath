@@ -3,13 +3,8 @@ import re
 import json
 from pathlib import Path
 
-# [FIX] Определяем пути относительно самого скрипта, а не рабочей директории
-# __file__ = .../mathag/backend/build_index.py
-# .parent = .../mathag/backend
-# .parent.parent = .../mathag
+# Опираемся на относительные пути от расположения скрипта
 BASE_DIR = Path(__file__).resolve().parent.parent
-
-# Путь к исходникам Mathlib внутри .lake
 LEAN_PACKAGES_DIR = BASE_DIR / "Lean" / ".lake" / "packages" / "mathlib" / "Mathlib"
 OUTPUT_FILE = BASE_DIR / "backend" / "mathlib_index.json"
 
@@ -18,62 +13,55 @@ def extract_theorems_from_file(file_path):
         with open(file_path, 'r', encoding='utf-8') as f:
             content = f.read()
     except Exception as e:
-        print(f"Skipping {file_path}: {e}")
         return []
     
-    # Простой Regex для поиска теорем и лемм (public)
-    # Ищет строки вида: theorem my_thm (args) : type :=
-    pattern = re.compile(r'^\s*(?:@[^ \n]+\s+)*\b(theorem|lemma)\s+([\w\.]+)\s*(.*?):\s*(.*?)\s*:=', re.MULTILINE | re.DOTALL)
+    # Ищем theorem, lemma, def, instance
+    # Захватываем имя и тип (то, что после :)
+    pattern = re.compile(r'^\s*(?:@[^ \n]+\s+)*\b(theorem|lemma|def|instance)\s+([\w\.]+)\s*(.*?):\s*(.*?)\s*:=', re.MULTILINE | re.DOTALL)
     
-    theorems = []
+    items = []
     for match in pattern.finditer(content):
         kind, name, args, statement = match.groups()
         
-        # Очистка формулировки от лишних пробелов и переносов
+        # Очистка от лишних пробелов
         clean_stmt = " ".join(statement.split())
-        if len(clean_stmt) > 300: # Пропускаем слишком длинные определения
+        
+        # Пропускаем слишком длинные/сложные определения, чтобы не засорять контекст
+        if len(clean_stmt) > 400: 
             continue
             
-        theorems.append({
+        # Если имя относительное (начинается не с Mathlib), можно попробовать оставить как есть,
+        # но лучше полагаться на RAG.
+        
+        items.append({
             "name": name,
-            "statement": clean_stmt[:500]
+            "statement": clean_stmt
         })
-    return theorems
+    return items
 
 def main():
     if not LEAN_PACKAGES_DIR.exists():
         print(f"Error: Directory {LEAN_PACKAGES_DIR} not found.")
-        print("1. Make sure you are in 'mathag' folder.")
-        print("2. Run 'python setup_lean.py' to download Mathlib cache.")
         return
 
-    all_theorems = []
-    print(f"Scanning {LEAN_PACKAGES_DIR}...")
+    print(f"Scanning ENTIRE Mathlib at {LEAN_PACKAGES_DIR}...")
+    print("This might take a minute...")
+
+    all_items = []
     
-    # Сканируем только важные папки для алгебры и чисел
-    target_dirs = ["Data/Int", "Data/Nat", "Algebra/Group", "Algebra/Ring", "Algebra/Parity"]
+    # Сканируем ВСЮ папку рекурсивно
+    for root, dirs, files in os.walk(LEAN_PACKAGES_DIR):
+        for file in files:
+            if file.endswith(".lean"):
+                path = Path(root) / file
+                items = extract_theorems_from_file(path)
+                all_items.extend(items)
     
-    for target in target_dirs:
-        search_path = LEAN_PACKAGES_DIR / target
-        if not search_path.exists(): 
-            print(f"Warning: Subfolder {target} not found, skipping.")
-            continue
-        
-        for root, _, files in os.walk(search_path):
-            for file in files:
-                if file.endswith(".lean"):
-                    path = Path(root) / file
-                    thms = extract_theorems_from_file(path)
-                    all_theorems.extend(thms)
+    print(f"Success! Found {len(all_items)} definitions and theorems.")
     
-    print(f"Found {len(all_theorems)} theorems.")
-    
-    if all_theorems:
-        with open(OUTPUT_FILE, 'w', encoding='utf-8') as f:
-            json.dump(all_theorems, f, indent=2, ensure_ascii=False)
-        print(f"Saved index to {OUTPUT_FILE}")
-    else:
-        print("No theorems found. Check if Mathlib is downloaded correctly.")
+    with open(OUTPUT_FILE, 'w', encoding='utf-8') as f:
+        json.dump(all_items, f, indent=2, ensure_ascii=False)
+    print(f"Saved to {OUTPUT_FILE}")
 
 if __name__ == "__main__":
     main()

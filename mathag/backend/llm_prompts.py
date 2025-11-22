@@ -8,7 +8,42 @@ def _client() -> OpenRouterClient:
     return OpenRouterClient()
 
 
-def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dict[str, str]]] = None) -> List[str]:
+def generate_proof_plan(problem: str, theorem_code: str) -> str:
+    """
+    Generates a high-level informal proof sketch to guide the formalization.
+    """
+    user_prompt = f"""
+    You are a mathematician drafting a proof plan before formalizing it in Lean 4.
+    
+    Problem (Natural Language):
+    {problem}
+
+    Formal Statement (Lean 4):
+    {theorem_code}
+
+    Task:
+    Write a concise, step-by-step informal proof sketch. 
+    Do NOT write Lean code yet. Write in English/Math.
+    Focus on the logic: "First, we use induction on n...", "Then we apply lemma X...", "Finally, we show contradiction...".
+    
+    Respond ONLY with the plan text.
+    """
+
+    response = _client().chat(
+        [
+            {"role": "system", "content": "You are a strategic mathematical planner."},
+            {"role": "user", "content": user_prompt},
+        ]
+    )
+    return response or "Proceed by logical deduction."
+
+
+def generate_next_tactic(
+    goal_state: str, 
+    history: str, 
+    hints: Optional[List[Dict[str, str]]] = None,
+    plan: str = ""
+) -> List[str]:
     # Формируем текст подсказок
     hints_text = ""
     if hints:
@@ -17,6 +52,9 @@ def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dic
 
     user_prompt = f"""
     We are proving a theorem in Lean 4 (Mathlib4).
+    
+    HIGH-LEVEL PROOF PLAN (Follow this guide):
+    {plan if plan else "Standard logical derivation."}
     
     IMPORTANT RULES & SYNTAX:
     1. **Lean 4 Only**: Do NOT use Lean 3 syntax (e.g., avoid 'begin...end', use 'by').
@@ -379,3 +417,43 @@ Do NOT output JSON. Output valid Markdown text.
         ]
     )
     return response
+
+
+def select_premises_llm(problem: str, goal_state: str, candidates: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """
+    Smart Premise Selection: Asks LLM to pick the most relevant theorems from a retrieved list.
+    """
+    # Формируем список кандидатов для промпта
+    candidates_text = ""
+    for i, c in enumerate(candidates):
+        candidates_text += f"[{i}] {c.get('name')}: {c.get('statement')}\n"
+
+    user_prompt = f"""
+    We are trying to prove the following theorem in Lean 4:
+    Problem: {problem}
+    Current Goal: {goal_state}
+
+    We have retrieved the following potential lemmas from Mathlib (using vector search):
+    {candidates_text}
+
+    Identify which of these lemmas (if any) are CRITICAL for the next step of the proof.
+    Select up to 5 most relevant lemmas. If a lemma seems irrelevant, ignore it.
+    
+    Respond with a JSON list of indices: {{"selected_indices": [0, 4, 12]}}
+    """
+
+    response = _client().chat_json(
+        [
+            {"role": "system", "content": "You are a senior mathematician helping to select lemmas for a proof."},
+            {"role": "user", "content": user_prompt},
+        ]
+    )
+    
+    selected_indices = response.get("selected_indices", [])
+    # Возвращаем отфильтрованный список
+    valid_results = []
+    for idx in selected_indices:
+        if isinstance(idx, int) and 0 <= idx < len(candidates):
+            valid_results.append(candidates[idx])
+            
+    return valid_results
