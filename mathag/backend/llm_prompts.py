@@ -91,23 +91,37 @@ def generate_next_tactic(
     2. **Parity**: Use 'Even n' and 'Odd n'. NEVER use 'n.even', 'n even', or 'n.is_even'.
     3. **Namespace Safety**: If the hint is 'even_or_odd' and mode is Integers, you MUST write 'Int.even_or_odd'.
     4. **Never output '...' or placeholders**. Write complete, valid Lean code.
+    5. **NO CHEATING**: NEVER use the tactic 'sorry' or 'admit'. If you are stuck, try a simpler step like 'unfold', 'intro', or 'simp'.
 
     CRITICAL TACTIC RULES (Fixes for common errors):
     1. **Proof by Contradiction**: 
-       - IF goal is `A → B` (an implication) -> You can use `contrapose` or `contrapose!`.
-       - IF goal is atomic (e.g., `Even n`, `n = 0`, `Odd m`) -> DO NOT use `contrapose`. **Use `by_contra h_neg` instead.**
-       - Example: For goal `Even n`, write `by_contra h_neg` to assume `¬Even n`.
-    2. **Introductions**:
+       - IF goal is `A → B` -> use `contrapose` or `contrapose!`.
+       - IF goal is atomic (`Even n`, `False`, etc.) -> use `by_contra h_neg`.
+    2. **Calculations (`calc`)**:
+       - **NEVER** use a raw `calc` block if the current goal is `False` or a logical proposition. `calc` proves equalities.
+       - **CORRECT:** `have h_calc : LHS = RHS := calc ...` (Assign the result to a hypothesis).
+       - **INCORRECT:** `calc ...` (Will fail with "type mismatch").
+    3. **Introductions**:
        - DO NOT use `intro` if the goal has no arrow `→` or `∀`. (Error: "no additional binders").
-       - If goal is `Even n`, just apply theorems or use `by_contra`.
+
+    GENERAL PROOF STRATEGIES:
+    1. **Closing Arithmetic Goals (The "Hammer" Tactics)**:
+       - Do not try to prove arithmetic properties manually step-by-step.
+       - Use `omega` (Best for Integers/Naturals, handles inequalities, parity, mod, divisibility).
+       - Use `ring` (For polynomial equalities like `(a+b)^2 = a^2 + 2ab + b^2`).
+       - Use `linarith` (For linear inequalities).
+    2. **Handling Existence (`∃`, `Even`, `Odd`, `dvd`)**:
+       - If `simp` or `aesop` fails to prove `Even x` or `∃ k, ...`, you must provide the witness explicitly.
+       - Example: To prove `Odd (2*k + 1)`, use tactic `use k` followed by `ring` or `omega`.
+       - Do not rely on `unfold` alone; give the value!
     3. **Cases on Integers**:
        - Instead of `cases n`, often it is better to use `rw [Int.even_iff_not_odd]` or apply `Int.even_or_odd`.
        - `cases` on Int creates complex subgoals ('ofNat', 'negSucc') that are hard to manage.
 
     STRATEGY TIPS:
     - PRIORITY 1: CHECK RAG HINTS with correct namespaces (see TYPE SYSTEM CONTEXT above).
-    - For simple arithmetic or algebra equality, try tactics: "ring", "linarith", or "simp".
-    - For Integers (Int): Avoid "induction n" unless you handle 'ofNat' and 'negSucc'. Use "intro" mostly.
+    - PRIORITY 2: Try automation first: `omega`, `ring`, `linarith`, `simp`, `aesop`.
+    - For Integers (Int): Avoid "induction n" unless you handle 'ofNat' and 'negSucc'.
     - Do NOT guess theorem names. Unfold definitions: "unfold Even at *", or use "simp [Even]".
     {hints_text}
 
@@ -386,8 +400,8 @@ def formalize_problem_statement(problem: str) -> List[str]:
     1. For "n is even", use the predicate: Even n
        (DO NOT use: n.even, n.is_even, or n even)
     2. For "n is odd", use the predicate: Odd n
-    3. For integers use type ℤ (entered as \\Z) or Int.
-    4. For natural numbers use type ℕ (entered as \\N) or Nat.
+    3. For integers use type Int (preferred) or ℤ.
+    4. For natural numbers use type Nat (preferred) or ℕ.
     5. Example: "if n^2 is even then n is even" -> "theorem solve_this (n : Int) (h : Even (n^2)) : Even n := by"
 
     Crucial rules:

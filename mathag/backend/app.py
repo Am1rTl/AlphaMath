@@ -22,7 +22,16 @@ parser.add_argument(
     action="store_true",
     help="Enable detailed agent logging.",
 )
+parser.add_argument(
+    "-p",
+    "--print-output",
+    action="store_true",
+    help="Print all LLM input/output to stdout.",
+)
 args, _ = parser.parse_known_args()
+
+if args.print_output:
+    os.environ["PRINT_LLM_OUTPUT"] = "1"
 
 logging.basicConfig(level=logging.INFO if args.debug_log else logging.WARNING)
 logger = logging.getLogger("mathag.agent")

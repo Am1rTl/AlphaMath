@@ -361,16 +361,21 @@ class SearchManager:
                     break
                 
                 if node.status == "verified":
-                    # Already solved, maybe look for better proof or just stop?
-                    # For now, if we found a solution, we might want to stop or keep searching.
-                    # The user said "If verified -> Victory".
-                    session.status = "completed"
-                    if not session.final_answer:
-                        session.final_answer = node.lean_code
-                    session.logs.append(_log_entry("Proof successfully constructed!", "success"))
-                    # Save before breaking
-                    self._save_session_to_db(session)
-                    break
+                    # [MODIFIED] Проверка на "чистоту" победы
+                    # Если доказательство содержит sorry/admit, мы НЕ считаем это успехом.
+                    # Мы просто оставляем этот узел в дереве (как тупик) и ищем дальше.
+                    if "sorry" in node.lean_code or "admit" in node.lean_code:
+                        session.logs.append(_log_entry("Found proof with 'sorry' - treating as partial/failed path.", "warning"))
+                        # Не прерываем цикл (break), пусть ищет честное доказательство
+                    else:
+                        # Настоящая победа
+                        session.status = "completed"
+                        if not session.final_answer:
+                            session.final_answer = node.lean_code
+                        session.logs.append(_log_entry("Proof successfully constructed!", "success"))
+                        # Save before breaking
+                        self._save_session_to_db(session)
+                        break
                 
                 if node.status == "failed":
                     # Should not happen often with UCT unless all children failed
@@ -473,6 +478,9 @@ class SearchManager:
             if not candidate:
                 continue
             
+            # Определяем, является ли тактика "читерской"
+            is_cheating = "sorry" in candidate or "admit" in candidate
+            
             # [FIX] Добавляем 'skip', чтобы Lean не падал с ошибкой "unexpected end of input"
             # если код заканчивается на ':= by'.
             if is_root_formalization:
@@ -506,6 +514,14 @@ class SearchManager:
                 score = 1.0 if is_root_formalization else evaluate_goal_llm(session.problem, new_goal_state)
                 if is_complete: 
                     score = 1.0
+                
+                # [NEW] ШТРАФ ЗА SORRY
+                # Если доказано через sorry, ставим почти ноль.
+                # Это сигнал для MCTS: "Сюда не ходи, тут плохо".
+                if is_cheating:
+                    score = 0.01
+                    # Технически Lean доволен, но мы помечаем это как предупреждение
+                    session.logs.append(_log_entry(f"   -> Tactic uses 'sorry/admit' - applying penalty score", "warning"))
 
                 # Обрезаем длинные названия для UI
                 display_name = candidate[:40] + "..." if len(candidate) > 40 else candidate
@@ -529,7 +545,8 @@ class SearchManager:
                 step_type = "Formalization" if is_root_formalization else "Tactic"
                 session.logs.append(_log_entry(f"   -> {step_type} OK: {display_name}", "info"))
                 
-                if is_complete:
+                # [FIX] Не останавливаемся, если это "читерская" победа
+                if is_complete and not is_cheating:
                     session.logs.append(_log_entry(f"Verified proof path found!", "success"))
                     session.logs.append(_log_entry(f"Generating human-readable explanation...", "system"))
                     
