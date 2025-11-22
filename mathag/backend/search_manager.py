@@ -332,6 +332,10 @@ class SearchManager:
                 
                 if is_complete:
                     session.logs.append(_log_entry(f"Verified proof path found!", "success"))
+                    session.final_answer = child.lean_code
+                    session.status = "completed"
+                    session.stop_event.set()
+                    return
             else:
                 # [FIX] Логируем конкретную ошибку от Lean, чтобы видеть причину в UI
                 error_preview = msg.replace('\n', ' ')[:200]
