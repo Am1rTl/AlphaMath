@@ -191,19 +191,50 @@ class SearchManager:
             if self.index_path.exists():
                 with open(self.index_path, "r", encoding="utf-8") as fh:
                     self.mathlib_docs = json.load(fh)
+                
                 corpus = [
                     f"{doc.get('name', '')} {doc.get('statement', '')}".strip()
                     for doc in self.mathlib_docs
                 ]
-                if corpus and SentenceTransformer:
+
+                if not corpus:
+                    return
+
+                if SentenceTransformer:
+                    # Путь к кэшу рядом с индексом
+                    cache_file = self.index_path.with_suffix('.npy') 
+                    
+                    # Загружаем саму модель (это быстро, если она скачана)
                     self.embedding_model = SentenceTransformer(
                         "sentence-transformers/all-mpnet-base-v2"
                     )
-                    embeddings = self.embedding_model.encode(
-                        corpus, convert_to_numpy=True, normalize_embeddings=True
-                    )
-                    self.embedding_matrix = embeddings
-                    print(f"[RAG] Loaded {len(corpus)} mathlib entries.")
+
+                    # ПРОВЕРКА КЭША
+                    if cache_file.exists():
+                        print(f"[RAG] Loading cached embeddings from {cache_file.name}...")
+                        self.embedding_matrix = np.load(cache_file)
+                        
+                        # Проверка на рассинхрон (если вы обновили mathlib_index.json, а кэш старый)
+                        if self.embedding_matrix.shape[0] != len(corpus):
+                            print(f"[RAG] Cache mismatch ({self.embedding_matrix.shape[0]} vs {len(corpus)}). Recomputing...")
+                            self.embedding_matrix = None # Сбрасываем, чтобы пересчитать
+                    
+                    # Если кэша нет или он сброшен — считаем и сохраняем
+                    if self.embedding_matrix is None:
+                        print(f"[RAG] Computing embeddings for {len(corpus)} items (this may take a while)...")
+                        # show_progress_bar=True покажет прогресс в консоли
+                        embeddings = self.embedding_model.encode(
+                            corpus, 
+                            convert_to_numpy=True, 
+                            normalize_embeddings=True,
+                            show_progress_bar=True 
+                        )
+                        self.embedding_matrix = embeddings
+                        np.save(cache_file, embeddings)
+                        print(f"[RAG] Embeddings saved to {cache_file.name}")
+                    
+                    print(f"[RAG] Ready. Loaded {len(corpus)} entries.")
+                
                 elif not SentenceTransformer:
                     print("[RAG] sentence-transformers not installed; skipping semantic index.")
             else:
