@@ -1,18 +1,21 @@
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+import sqlite3
+import json
+from dataclasses import dataclass, field, asdict
 from pathlib import Path
 import math
-import json
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
+
 try:
     from sentence_transformers import SentenceTransformer
-except ImportError:  # graceful fallback
+except ImportError:
     SentenceTransformer = None
 
 BASE_DIR = Path(__file__).resolve().parents[1]
+DB_PATH = BASE_DIR / "mathag.db"
 
 from lean_server import LeanServerProcess
 from llm_prompts import (
@@ -74,6 +77,7 @@ class SearchSession:
     beam_width: int = 3
     stop_event: threading.Event = field(default_factory=threading.Event)
     thread: Optional[threading.Thread] = None
+    created_at: float = field(default_factory=time.time)
 
 
 class SearchManager:
@@ -85,7 +89,98 @@ class SearchManager:
         self.mathlib_docs: List[Dict[str, str]] = []
         self.embedding_model: Optional[SentenceTransformer] = None
         self.embedding_matrix: Optional[np.ndarray] = None
+        
+        self._init_db()
         self._load_search_index()
+
+    def _init_db(self):
+        """Initialize SQLite database for session persistence"""
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    problem TEXT,
+                    status TEXT,
+                    final_answer TEXT,
+                    tree_data TEXT,
+                    logs TEXT,
+                    created_at REAL
+                )
+            """)
+            conn.commit()
+
+    def _save_session_to_db(self, session: SearchSession):
+        """Save session state to database"""
+        # Serialize nodes as flat dictionary for reliable restoration
+        nodes_dump = {nid: asdict(n) for nid, n in session.nodes.items()}
+        
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO sessions (id, problem, status, final_answer, tree_data, logs, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                session.id, 
+                session.problem, 
+                session.status, 
+                session.final_answer,
+                json.dumps(nodes_dump),
+                json.dumps(session.logs),
+                session.created_at
+            ))
+            conn.commit()
+
+    def _load_session_from_db(self, session_id: str) -> Optional[SearchSession]:
+        """Load session from database"""
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.execute(
+                "SELECT id, problem, status, final_answer, tree_data, logs, created_at FROM sessions WHERE id = ?",
+                (session_id,)
+            )
+            row = cursor.fetchone()
+            
+        if not row:
+            return None
+            
+        # Restore nodes from serialized data
+        nodes_raw = json.loads(row[4])
+        nodes = {nid: SearchNode(**data) for nid, data in nodes_raw.items()}
+        
+        # Find root node (has parent_id = None)
+        root_id = next((nid for nid, n in nodes.items() if n.parent_id is None), "")
+        
+        session = SearchSession(
+            id=row[0],
+            problem=row[1],
+            status=row[2],
+            final_answer=row[3],
+            logs=json.loads(row[5]),
+            nodes=nodes,
+            root_id=root_id,
+            created_at=row[6]
+        )
+        
+        # If session was running when server restarted, mark as interrupted
+        if session.status == "running":
+            session.status = "interrupted"
+             
+        self.sessions[session.id] = session
+        return session
+
+    def get_all_sessions_summary(self) -> List[Dict[str, Any]]:
+        """Get list of all sessions for sidebar history"""
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.execute(
+                "SELECT id, problem, status, created_at FROM sessions ORDER BY created_at DESC"
+            )
+            return [
+                {
+                    "id": r[0], 
+                    "problem": r[1][:50] + "..." if len(r[1]) > 50 else r[1], 
+                    "status": r[2],
+                    "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(r[3]))
+                } 
+                for r in cursor.fetchall()
+            ]
 
     def _load_search_index(self):
         try:
@@ -166,6 +261,9 @@ class SearchManager:
         if self.logger:
             self.logger.info("[%s] Session created: %s", session_id, problem[:80])
         self.sessions[session_id] = session
+        
+        # Save initial state to database
+        self._save_session_to_db(session)
 
         worker = threading.Thread(target=self._search_loop, args=(session,), daemon=True)
         session.thread = worker
@@ -173,7 +271,12 @@ class SearchManager:
         return session
 
     def get_session(self, session_id: str) -> Optional[SearchSession]:
-        return self.sessions.get(session_id)
+        # Check active sessions in memory first
+        if session_id in self.sessions:
+            return self.sessions[session_id]
+        
+        # If not in memory, try loading from database
+        return self._load_session_from_db(session_id)
 
     def stop_session(self, session_id: str) -> bool:
         session = self.sessions.get(session_id)
@@ -184,11 +287,20 @@ class SearchManager:
         session.logs.append(_log_entry("Session stopped by user.", "system"))
         if session.lean:
             session.lean.shutdown()
+        
+        self._save_session_to_db(session)
         return True
 
     def _search_loop(self, session: SearchSession) -> None:
         try:
+            last_save_time = time.time()
+            
             while not session.stop_event.is_set() and session.status == "running":
+                # Periodic save every 2 seconds so UI sees progress
+                if time.time() - last_save_time > 2.0:
+                    self._save_session_to_db(session)
+                    last_save_time = time.time()
+
                 node = self._select_node(session)
                 if not node:
                     break
@@ -198,8 +310,11 @@ class SearchManager:
                     # For now, if we found a solution, we might want to stop or keep searching.
                     # The user said "If verified -> Victory".
                     session.status = "completed"
-                    session.final_answer = node.lean_code
+                    if not session.final_answer:
+                        session.final_answer = node.lean_code
                     session.logs.append(_log_entry("Proof successfully constructed!", "success"))
+                    # Save before breaking
+                    self._save_session_to_db(session)
                     break
                 
                 if node.status == "failed":
@@ -226,6 +341,9 @@ class SearchManager:
                 session.status = "failed" if not session.final_answer else "completed"
             if session.lean:
                 session.lean.shutdown()
+            
+            # Final save on completion
+            self._save_session_to_db(session)
 
     def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))

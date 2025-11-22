@@ -140,6 +140,12 @@ def control_session(session_id: str):
     return jsonify({"error": "Unsupported command"}), 400
 
 
+@app.route("/api/history", methods=["GET"])
+def get_history():
+    """Get list of all sessions for sidebar"""
+    return jsonify(search_manager.get_all_sessions_summary())
+
+
 # Legacy endpoints
 @app.route("/api/strategies", methods=["POST"])
 def legacy_strategies():

@@ -25,6 +25,10 @@ const elements = {
   treeWrapper: document.getElementById("tree-wrapper"),
   treeCanvas: d3.select("#tree-canvas"),
   finalAnswer: document.getElementById("final-answer"),
+  menuBtn: document.getElementById("menu-btn"),
+  sidebar: document.getElementById("sidebar"),
+  closeSidebar: document.getElementById("close-sidebar"),
+  historyList: document.getElementById("history-list"),
 };
 
 elements.problemInput.value = INITIAL_PROBLEM;
@@ -72,8 +76,29 @@ const updateIndicators = (status = "idle", latestMessage = "") => {
 
 const setFinalAnswer = (text, loading = false) => {
   if (!elements.finalAnswer) return;
-  elements.finalAnswer.textContent = text;
+
   elements.finalAnswer.classList.toggle("loading", loading);
+
+  // Если идет загрузка, просто показываем текст (например "Computing...")
+  if (loading) {
+    elements.finalAnswer.textContent = text;
+    return;
+  }
+
+  // Если текста нет
+  if (!text) {
+    elements.finalAnswer.textContent = defaultFinalAnswer;
+    return;
+  }
+
+  // Пытаемся отрендерить Markdown
+  try {
+    // marked.parse превращает "**bold**" в "<strong>bold</strong>" и т.д.
+    elements.finalAnswer.innerHTML = marked.parse(text);
+  } catch (e) {
+    console.error("Markdown parsing failed, falling back to raw text:", e);
+    elements.finalAnswer.textContent = text;
+  }
 };
 
 setFinalAnswer(defaultFinalAnswer, false);
@@ -369,6 +394,60 @@ const startSolver = async () => {
     alert(`Failed to start session: ${error.message}`);
   }
 };
+
+// Sidebar functionality
+const loadHistory = async () => {
+  try {
+    const history = await fetchJson("/history");
+    renderHistory(history);
+  } catch (e) {
+    console.error("Failed to load history", e);
+  }
+};
+
+const renderHistory = (items) => {
+  elements.historyList.innerHTML = items.map(item => `
+    <div class="history-item ${item.id === currentSessionId ? 'active' : ''}" onclick="loadSession('${item.id}')">
+      <span class="history-date">${item.date}</span>
+      <div class="history-problem">${item.problem}</div>
+      <span class="history-status" style="color: ${getStatusColor(item.status)}">${item.status}</span>
+    </div>
+  `).join("");
+};
+
+const getStatusColor = (status) => {
+  if (status === 'completed') return 'var(--success)';
+  if (status === 'failed') return 'var(--error)';
+  if (status === 'running') return 'var(--warn)';
+  if (status === 'interrupted') return 'var(--muted)';
+  return 'var(--muted)';
+};
+
+window.loadSession = (sessionId) => {
+  currentSessionId = sessionId;
+  elements.sidebar.classList.remove("open");
+
+  // Reset UI before loading
+  logs = [];
+  setFinalAnswer("Loading session...", true);
+  renderLogs();
+
+  // Clear existing poll if any
+  if (pollHandle) clearInterval(pollHandle);
+
+  // Start polling for selected session
+  pollHandle = setInterval(pollSession, 2000);
+  pollSession(); // Load immediately
+};
+
+elements.menuBtn.addEventListener("click", () => {
+  elements.sidebar.classList.add("open");
+  loadHistory();
+});
+
+elements.closeSidebar.addEventListener("click", () => {
+  elements.sidebar.classList.remove("open");
+});
 
 renderLogs();
 refreshTree();
