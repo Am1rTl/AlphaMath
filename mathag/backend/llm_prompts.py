@@ -28,8 +28,14 @@ def generate_next_tactic(goal_state: str, history: str, hints: Optional[List[Dic
     7. **Never output '...' or placeholders**. Write complete, valid Lean code.
     
     STRATEGY TIPS:
+    - PRIORITY 1: CHECK RAG HINTS.
+      * If the hint is an equivalence (↔), use "rw [HintName] at h" or "rw [HintName]".
+      * If the hint is an implication (→), use "apply HintName".
+      * Example: To use 'Int.even_pow' (which is n^k is even ↔ n is even), WRITE: "rw [Int.even_pow] at h".
+    - Avoid "cases n" on Integers unless absolutely necessary. It creates complex subgoals ('ofNat', 'negSucc') that are hard to manage.
+    - If you use "contrapose!", check the new goal carefully. Variables might move into the goal statement.
     - For simple arithmetic or algebra equality, try tactics: "ring", "linarith", or "simp".
-    - For Integers (Int): Induction works differently than Nat. Avoid "induction n" unless you handle 'ofNat' and 'negSucc'. Use "cases n" or "intro" mostly.
+    - For Integers (Int): Induction works differently than Nat. Avoid "induction n" unless you handle 'ofNat' and 'negSucc'. Use "intro" mostly.
     - Do NOT guess theorem names (like Int.pow_two). Instead, unfold definitions: "unfold Even at *", or use "simp [Even]".
     - Avoid "split" tactic unless the goal has if/else or match expressions.
     - **Variable renaming**: When using cases or induction, be careful with variable names. Look at the Goal State to see generated names (like n✝). You may need to rename them using "rename_i".
