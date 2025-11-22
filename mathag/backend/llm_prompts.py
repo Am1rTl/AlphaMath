@@ -44,41 +44,71 @@ def generate_next_tactic(
     hints: Optional[List[Dict[str, str]]] = None,
     plan: str = ""
 ) -> List[str]:
+    # 1. АВТОМАТИЧЕСКАЯ ДЕТЕКЦИЯ ТИПА (Python Logic)
+    # Мы сами проверяем, есть ли в цели символы целых или натуральных чисел
+    type_context_instruction = ""
+    is_integer = "ℤ" in goal_state or "Int" in goal_state
+    is_natural = "ℕ" in goal_state or "Nat" in goal_state
+
+    if is_integer and not is_natural:
+        type_context_instruction = "STRICT MODE: The goal uses Integers (ℤ). ALL lemmas MUST be prefixed with 'Int.' (e.g., use 'Int.even_add', NOT 'Nat.even_add')."
+    elif is_natural and not is_integer:
+        type_context_instruction = "STRICT MODE: The goal uses Natural numbers (ℕ). ALL lemmas MUST be prefixed with 'Nat.' (e.g., use 'Nat.prime_iff', NOT 'Int.prime_iff')."
+    elif is_integer and is_natural:
+        type_context_instruction = "MIXED MODE: The goal contains both ℤ and ℕ. Check variable types carefully before applying theorems."
+
     # Формируем текст подсказок
     hints_text = ""
     if hints:
-        hints_list = "\n".join([f"- {h.get('name')}: {h.get('statement')}" for h in hints])
-        hints_text = f"\n\nREFERENCED THEOREMS (Use these exact names if applicable):\n{hints_list}"
+        # Добавляем инструкцию к подсказкам
+        hints_list = []
+        for h in hints:
+            name = h.get('name')
+            stmt = h.get('statement')
+            # Если мы точно знаем тип, мы можем даже попытаться "подсказать" префикс прямо здесь
+            if is_integer and not "Int." in name and not "Nat." in name:
+                hints_list.append(f"- {name} (Likely 'Int.{name}'): {stmt}")
+            elif is_natural and not "Int." in name and not "Nat." in name:
+                hints_list.append(f"- {name} (Likely 'Nat.{name}'): {stmt}")
+            else:
+                hints_list.append(f"- {name}: {stmt}")
+        
+        hints_str = "\n".join(hints_list)
+        hints_text = f"\n\nREFERENCED THEOREMS (Use these exact names if applicable):\n{hints_str}"
 
     user_prompt = f"""
     We are proving a theorem in Lean 4 (Mathlib4).
     
-    HIGH-LEVEL PROOF PLAN (Follow this guide):
+    HIGH-LEVEL PROOF PLAN:
     {plan if plan else "Standard logical derivation."}
     
-    IMPORTANT RULES & SYNTAX:
-    1. **Lean 4 Only**: Do NOT use Lean 3 syntax (e.g., avoid 'begin...end', use 'by').
-    2. Use 'Int' for Integers, 'Nat' for Natural numbers.
-    3. **Parity**: Use 'Even n' and 'Odd n'. NEVER use 'n.even', 'n even', or 'n.is_even'.
-    4. **Modular arithmetic**: Use 'n % 2 = 0' or 'n % 2 = 1' if Even/Odd predicates are not enough.
-    5. Check the Goal State carefully.
-    6. **Never output '...' or placeholders**. Write complete, valid Lean code.
-    
-    CRITICAL: NAMESPACE HANDLING
-    - Mathlib4 puts theorems in namespaces like 'Int' or 'Nat'.
-    - If the goal uses Integers (ℤ or Int) and the hint is 'even_or_odd', YOU MUST WRITE 'Int.even_or_odd'.
-    - If the goal uses Naturals (ℕ or Nat), WRITE 'Nat.even_or_odd'.
-    - If a hint fails with "unknown identifier", try prefixing 'Int.', 'Nat.', or 'Mathlib.Data.Int.'.
+    === TYPE SYSTEM CONTEXT (DETECTED AUTOMATICALLY) ===
+    {type_context_instruction}
+    ====================================================
+
+    IMPORTANT RULES:
+    1. **Lean 4 Syntax Only**: Do NOT use Lean 3 syntax (e.g., avoid 'begin...end', use 'by').
+    2. **Parity**: Use 'Even n' and 'Odd n'. NEVER use 'n.even', 'n even', or 'n.is_even'.
+    3. **Namespace Safety**: If the hint is 'even_or_odd' and mode is Integers, you MUST write 'Int.even_or_odd'.
+    4. **Never output '...' or placeholders**. Write complete, valid Lean code.
+
+    CRITICAL TACTIC RULES (Fixes for common errors):
+    1. **Proof by Contradiction**: 
+       - IF goal is `A → B` (an implication) -> You can use `contrapose` or `contrapose!`.
+       - IF goal is atomic (e.g., `Even n`, `n = 0`, `Odd m`) -> DO NOT use `contrapose`. **Use `by_contra h_neg` instead.**
+       - Example: For goal `Even n`, write `by_contra h_neg` to assume `¬Even n`.
+    2. **Introductions**:
+       - DO NOT use `intro` if the goal has no arrow `→` or `∀`. (Error: "no additional binders").
+       - If goal is `Even n`, just apply theorems or use `by_contra`.
+    3. **Cases on Integers**:
+       - Instead of `cases n`, often it is better to use `rw [Int.even_iff_not_odd]` or apply `Int.even_or_odd`.
+       - `cases` on Int creates complex subgoals ('ofNat', 'negSucc') that are hard to manage.
 
     STRATEGY TIPS:
-    - PRIORITY 1: CHECK RAG HINTS with Namespaces.
-      * Example: Hint 'odd_iff_not_even' for Int -> Use "rw [Int.odd_iff_not_even] at h".
-    - Avoid "cases n" on Integers unless absolutely necessary. It creates complex subgoals ('ofNat', 'negSucc') that are hard to manage.
-    - If you use "contrapose!", check the new goal carefully.
+    - PRIORITY 1: CHECK RAG HINTS with correct namespaces (see TYPE SYSTEM CONTEXT above).
     - For simple arithmetic or algebra equality, try tactics: "ring", "linarith", or "simp".
-    - For Integers (Int): Induction works differently than Nat. Avoid "induction n" unless you handle 'ofNat' and 'negSucc'. Use "intro" mostly.
+    - For Integers (Int): Avoid "induction n" unless you handle 'ofNat' and 'negSucc'. Use "intro" mostly.
     - Do NOT guess theorem names. Unfold definitions: "unfold Even at *", or use "simp [Even]".
-    - **Check goal type**: If the goal is "Even n" (not an implication), do NOT use "intro". Only use "intro" when the goal is an implication (→) or universal quantifier (∀).
     {hints_text}
 
     Previous code:
@@ -102,7 +132,7 @@ def generate_next_tactic(
         [
             {
                 "role": "system",
-                "content": "You are a Lean 4 (Mathlib4) expert and tactic generator. You MUST write strictly in Lean 4 syntax. Do NOT use Lean 3 syntax or theorems. You output only valid JSON.",
+                "content": "You are a Lean 4 expert. You strictly follow namespace instructions and tactic safety rules.",
             },
             {"role": "user", "content": user_prompt},
         ]
