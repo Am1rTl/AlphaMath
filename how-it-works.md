@@ -11,19 +11,19 @@ graph TD
     User[Пользователь] -->|1. Ввод задачи| API[Flask API]
     API -->|2. Создание сессии| SM[Менеджер Поиска]
     
-    subgraph "Цикл Рассуждений (Reasoning Loop)"
+    subgraph "Цикл Рассуждений"
         SM -->|3. Формализация| LLM_F["LLM (Формализатор)"]
         LLM_F -->|Lean код| SM
         
-        SM -->|4. Выбор узла (MCTS)| Tree[Дерево Поиска]
+        SM -->|4. Выбор узла MCTS| Tree[Дерево Поиска]
         Tree -->|Текущая цель| RAG[RAG Система]
         RAG -->|Похожие теоремы| LLM_G["LLM (Генератор Тактик)"]
         
         LLM_G -->|Кандидаты тактик| Lean[Сервер Lean 4]
         Lean -->|5. Верификация| Result{Успех?}
         
-        Result -->|Да (Новая цель)| Tree
-        Result -->|Нет (Ошибка)| Repair["LLM (Repair)"]
+        Result -->|Да - Новая цель| Tree
+        Result -->|Нет - Ошибка| Repair["LLM (Repair)"]
         Repair -->|Исправленная тактика| Lean
     end
     
