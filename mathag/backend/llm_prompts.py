@@ -402,7 +402,7 @@ def formalize_problem_statement(problem: str) -> List[str]:
     2. For "n is odd", use the predicate: Odd n
     3. For integers use type Int (preferred) or ℤ.
     4. For natural numbers use type Nat (preferred) or ℕ.
-    5. Example: "if n^2 is even then n is even" -> "theorem solve_this (n : Int) (h : Even (n^2)) : Even n := by"
+    5. Example: "Problem about prime numbers" -> "theorem solve_this (p : Nat) (h : Nat.Prime p) : ... := by"
 
     Crucial rules:
     1. Start with 'theorem' or 'example'.

@@ -631,6 +631,7 @@ class SearchManager:
         tree = self._build_tree(session, session.root_id)
         return {
             "sessionId": session.id,
+            "problem": session.problem,
             "status": session.status,
             "finalAnswer": session.final_answer,
             "tree": tree,

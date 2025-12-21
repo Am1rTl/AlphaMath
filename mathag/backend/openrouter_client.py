@@ -26,8 +26,8 @@ class OpenRouterClient:
         #self.model = "google/gemini-2.0-flash-lite-001"
         #self.model = "qwen/qwen3-32b"
         #self.model = "openai/gpt-5-nano"
-        #self.model = "google/gemini-2.5-flash-lite-preview-09-2025"
-        self.model = "google/gemini-2.5-flash"
+        self.model = "google/gemini-2.5-flash-lite-preview-09-2025"
+        #self.model = "google/gemini-2.5-flash"
         self.site_url = site_url or os.getenv("OPENROUTER_SITE_URL", "https://example.com")
         self.app_name = app_name or os.getenv("OPENROUTER_APP_NAME", "MathAG Agent")
         self.base_url = base_url or os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
