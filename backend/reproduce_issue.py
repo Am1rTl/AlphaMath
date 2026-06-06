@@ -3,7 +3,7 @@ from pathlib import Path
 from lean_server import LeanServerProcess
 
 def test_done_probe():
-    lean_root = Path("/home/amir/Documents/AlphaMath/mathag")
+    lean_root = Path(__file__).resolve().parent.parent
     server = LeanServerProcess(lean_root)
     
     # Wait for initialization

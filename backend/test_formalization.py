@@ -2,7 +2,8 @@
 """Test the formalize_problem_statement function"""
 
 import sys
-sys.path.insert(0, '/home/amir/Documents/AlphaMath/mathag/backend')
+import os
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 from llm_prompts import formalize_problem_statement
 
