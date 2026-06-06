@@ -1,2 +1,3 @@
-/mathag/backend/__pycache__/
-/mathag/backend/mathlib_index.npy
+__pycache__/
+*.pyc
+backend/mathlib_index.npy
