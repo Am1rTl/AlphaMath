@@ -153,3 +153,51 @@ class TestAdaptiveBranches(unittest.TestCase):
         rejected = session.nodes[node.children[9]]
         self.assertEqual((rejected.status, rejected.details), ("rejected", "unknown tactic"))
         self.assertEqual(session.lean.verify.call_count, 10)
+
+
+class TestLeanDiagnostics(unittest.TestCase):
+    def setUp(self):
+        self.manager = SearchManager.__new__(SearchManager)
+        self.node = SearchNode("n", None, 2, "step", "", "pending", 1,
+                               lean_code="theorem t (h : True) : True := by", goal_state="⊢ True")
+        self.session = SearchSession("s", "", "running", root_id="n", nodes={"n": self.node},
+                                     lean=Mock(), budget=SearchBudget(max_calls=1))
+        self.manager._generate_tactics = Mock(return_value=["simplify", "exact?"])
+
+    def test_slow_check_retried_once_other_proposals_still_run(self):
+        self.session.lean.verify.side_effect = [(False, "Lean check timed out", "")] * 2 + [(True, "", "⊢ True")]
+        self.manager._expand_node(self.session, self.node)
+        self.assertEqual(self.session.lean.verify.call_count, 3)
+        statuses = [self.session.nodes[c].status for c in self.node.children]
+        self.assertEqual(statuses, ["timed_out", "pending"])
+        self.assertEqual(self.manager._select_node(self.session).status, "pending")
+
+    def test_deadline_preserves_proposal_for_next_round(self):
+        self.session.report.update(maxAttempts=0, attempt=2)
+        self.session.budget.started -= 280
+        self.session.lean.verify.return_value = (False, "Lean check timed out", "")
+        with self.assertRaises(BudgetExceeded):
+            self.manager._expand_node(self.session, self.node)
+        self.assertFalse(self.node.children)
+        self.assertEqual(self.node.proposals[0]["tactic"], "simplify")
+        self.assertEqual(self.node.proposals[0]["_leanRetries"], ["check"])
+        self.session.budget = SearchBudget(max_calls=1)
+        self.session.lean.verify.return_value = (True, "", "⊢ True")
+        self.manager._expand_node(self.session, self.node)
+        self.assertEqual(self.session.lean.verify.call_count, 3)
+        self.manager._generate_tactics.assert_called_once()
+
+    def test_legacy_recovery_is_idempotent(self):
+        syntax = "have hav\u200b\u200boid := h"
+        for id, tactic, diag in [("s", syntax, "expected token"), ("t", "slow", "Lean check timed out")]:
+            leaf = SearchNode(id, self.node.id, 3, "idea", diag, "rejected", 0,
+                              lean_code=self.node.lean_code + "\n  " + tactic)
+            self.node.children.append(id)
+            self.node.tried.append(tactic)
+            self.session.nodes[id] = leaf
+        for _ in range(2):
+            self.manager._recover_inconclusive_checks(self.session)
+        self.assertEqual([p["tactic"] for p in self.node.proposals], ["have havoid := h", "slow"])
+        self.assertEqual(self.session.nodes["t"].status, "timed_out")
+        self.assertEqual(self.node.tried, [syntax])
+        self.assertEqual(self.manager._clean_tactic('exact "a\u200bb"'), 'exact "a\u200bb"')

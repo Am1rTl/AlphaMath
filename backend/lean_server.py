@@ -8,6 +8,9 @@ import threading
 from pathlib import Path
 
 
+LEAN_TIMEOUT = "Lean check timed out"
+
+
 class LeanServerProcess:
     def __init__(self, lean_root: Path):
         project = Path(lean_root).resolve()
@@ -58,7 +61,7 @@ class LeanServerProcess:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.communicate()
-                return False, "Lean check timed out", ""
+                return False, LEAN_TIMEOUT, ""
             finally:
                 with self.lock:
                     self.process = None
@@ -76,6 +79,13 @@ class LeanServerProcess:
             if item.get("kind") == "Tactic.unsolvedGoals":
                 goals.append(msg)
             elif item.get("severity") == "error" or "uses 'sorry'" in msg:
+                position = item.get("pos") or {}
+                line_no = position.get("line")
+                lines = text.splitlines()
+                if isinstance(line_no, int) and 1 <= line_no <= len(lines):
+                    column = position.get("column", 0) + 1
+                    snippet = lines[line_no - 1][:240].replace("\u200b", "⟨U+200B⟩")
+                    msg = f"{msg} (line {line_no}, column {column})\n{snippet}"
                 return False, msg, ""
             elif item.get("severity") == "information" and item.get("pos", {}).get("line") == len(text.splitlines()):
                 self.axioms = msg

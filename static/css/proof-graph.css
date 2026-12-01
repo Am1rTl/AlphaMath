@@ -1,0 +1,25 @@
+.dashboard:has(.proof-graph-panel) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dashboard:has(.proof-graph-panel) .log-panel { grid-column: auto; }
+.proof-graph-panel { min-width: 0; }
+.graph-key { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem 1rem; margin-bottom: .65rem; }
+.graph-key span { display: inline-flex; align-items: center; gap: .4rem; color: #a7b7cb; font-size: .73rem; }
+.graph-key span::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: #d3b37f; }
+.graph-key .explored::before { background: #74a8e7; }
+.graph-key .timed-out::before { background: #b8a2ec; }
+[data-status="timed_out"] .tree-state { color: #b8a2ec; }
+.graph-key .proved::before { background: #6ee7b7; }
+.graph-key .rejected::before { background: #f2909e; }
+#graph-viewport {
+  position: relative; overflow: auto; flex: 1 1 auto; height: clamp(245px, 47vh, 610px); min-height: 200px;
+  background-color: #050d19; background-image: radial-gradient(#223044 1px, transparent 1px);
+  background-size: 15px 15px; border: 1px solid #233348; border-radius: 12px;
+}
+#graph-viewport:focus-visible { outline: 2px solid #93c5fd; }
+.graph-space { min-width: 100%; min-height: 100%; }
+.graph-space canvas { display: block; position: sticky; left: 0; top: 0; }
+#graph-caption { margin-top: .55rem; font-size: .76rem; color: #adc1d9; min-height: 1rem;
+  text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+@media (max-width: 760px) {
+  .dashboard:has(.proof-graph-panel) { grid-template-columns: minmax(0, 1fr); }
+  #graph-viewport { height: 280px; }
+}

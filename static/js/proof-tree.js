@@ -1,6 +1,8 @@
+import {ProofGraph} from "./proof-graph.js";
+
 // Branches are fetched independently. Rows outside the scroll viewport stay out of the DOM.
 const ROW_HEIGHT = 38;
-const labels = {pending: "Open", expanded: "Explored", verified: "Proved", failed: "Exhausted", rejected: "Rejected"};
+const labels = {pending: "Open", expanded: "Explored", verified: "Proved", failed: "Exhausted", rejected: "Rejected", timed_out: "Timed out"};
 
 export class ProofTree {
   constructor(viewport, select) {
@@ -11,6 +13,13 @@ export class ProofTree {
     viewport.append(this.surface);
     viewport.addEventListener("scroll", () => this.schedulePaint(), {passive: true});
     new ResizeObserver(() => this.schedulePaint()).observe(viewport);
+    this.graph = new ProofGraph(document.getElementById("graph-viewport"), (id, index) => {
+      const top = index * ROW_HEIGHT;
+      if (top < viewport.scrollTop || top + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight) {
+        viewport.scrollTop = Math.max(0, top - viewport.clientHeight / 2);
+      }
+      this.select(id);
+    });
     this.reset(null);
   }
 
@@ -27,7 +36,9 @@ export class ProofTree {
     this.rotation = 0;
     this.rows = [];
     this.root = this.selected = null;
+    this.graph.reset();
     this.pageSize = 8;
+    this.totalNodes = null;
     this.viewport.scrollTop = 0;
     this.surface.replaceChildren();
     this.surface.style.height = "0px";
@@ -81,7 +92,10 @@ export class ProofTree {
     const changed = this.merge(data);
     const selected = this.selected !== data.node.id;
     this.selected = data.node.id;
-    if (changed || selected) this.layout();
+    const total = data.report?.totalNodes;
+    const totalChanged = Number.isSafeInteger(total) && total !== this.totalNodes;
+    if (totalChanged) this.totalNodes = total;
+    if (changed || selected || totalChanged) this.layout();
   }
 
   request(id, offset) {
@@ -168,10 +182,11 @@ export class ProofTree {
       }
     }
     this.rows = rows;
+    this.graph.update(rows, this.nodes, this.selected);
     this.surface.style.minWidth = Math.max(260, 210 + maxDepth * 17) + "px";
     this.surface.style.height = rows.length * ROW_HEIGHT + "px";
     document.getElementById("tree-range").textContent =
-      `${this.nodes.size} nodes loaded`;
+      this.totalNodes >= this.nodes.size ? `${this.nodes.size} of ${this.totalNodes} nodes loaded` : `${this.nodes.size} nodes loaded`;
     this.schedulePaint();
   }
 

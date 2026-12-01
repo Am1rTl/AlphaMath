@@ -30,6 +30,10 @@ class TestLeanServer(unittest.TestCase):
                         self.assertEqual(ok and not goal, complete, message)
                         if valid and not complete:
                             self.assertIn("⊢", goal)
+                ok, message, _ = lean.verify(header + "have hav\u200b\u200boid := n")
+                self.assertFalse(ok)
+                self.assertIn("line 2, column", message)
+                self.assertIn("hav⟨U+200B⟩⟨U+200B⟩oid", message)
                 header = "axiom unreviewed : False\ntheorem checked : False := by"
                 ok, report = lean.audit(header + "\n  exact unreviewed", header, 10)
                 self.assertFalse(ok)

@@ -153,7 +153,7 @@ function openSession(id) {
   url.searchParams.set("session", id);
   window.history.replaceState(null, "", url);
   page = null;
-  byId("sidebar").classList.remove("open");
+  if (sidebar.open) sidebar.close();
   navigate(null);
 }
 
@@ -224,44 +224,107 @@ solve.onclick = async () => {
   }
 };
 
-byId("menu-btn").onclick = async () => {
-  byId("sidebar").classList.add("open");
-  const list = byId("history-list");
-  list.replaceChildren();
-  async function load(start) {
-    try {
-      const items = await api("/history?offset=" + start);
-      for (const item of items) {
-        const row = element("div", "", "history-item");
-        const button = element("button", item.date + " · " + item.problem + " · " + item.status);
-        button.onclick = () => openSession(item.id);
-        const remove = element("button", "Delete", "delete-btn");
-        remove.onclick = async () => {
-          if (!confirm("Delete this session?")) return;
-          try {
-            await api("/session/" + item.id, {method: "DELETE"});
-            if (session === item.id) {
-              const url = new URL(location.href);
-              url.searchParams.delete("session");
-              location.replace(url);
-            }
-            row.remove();
-          } catch (error) { byId("phase-indicator").textContent = error.message; }
-        };
-        row.append(button, remove);
-        list.append(row);
-      }
-      if (items.length === 30) {
-        const more = element("button", "More sessions");
-        more.onclick = () => { more.remove(); load(start + 30); };
-        list.append(more);
-      }
-    } catch (error) { list.append(element("p", error.message)); }
-  }
-  await load(0);
-};
-byId("close-sidebar").onclick = () => byId("sidebar").classList.remove("open");
+const sidebar = byId("sidebar");
+const menuButton = byId("menu-btn");
+const historyList = byId("history-list");
+const historyFeedback = byId("history-feedback");
+const historyMore = byId("history-more");
+let historyRequest;
 
+function updateHistoryCount() {
+  const count = historyList.childElementCount;
+  historyFeedback.textContent = count ? count + (count === 1 ? " session shown" : " sessions shown") : "No sessions yet.";
+}
+
+function historyRow(item) {
+  const row = element("div", "", "history-item");
+  const button = element("button", "", "history-open");
+  const current = item.id === session;
+  const title = item.title || item.problem;
+  if (current) {
+    row.classList.add("active");
+    button.setAttribute("aria-current", "page");
+  }
+  const status = current && page ? page.status : item.status;
+  const state = element("span", status, "history-status");
+  state.dataset.status = status;
+  const meta = element("span", "", "history-meta");
+  meta.append(state, element("span", item.date, "history-date"));
+  button.append(element("span", title, "history-title"), meta);
+  button.onclick = () => openSession(item.id);
+  const remove = element("button", "Delete", "delete-btn");
+  remove.setAttribute("aria-label", "Delete session: " + title);
+  remove.onclick = async () => {
+    if (!confirm("Delete this session?")) return;
+    remove.disabled = true;
+    try {
+      await api("/session/" + item.id, {method: "DELETE"});
+      if (session === item.id) {
+        const url = new URL(location.href);
+        url.searchParams.delete("session");
+        location.replace(url);
+        return;
+      }
+      const next = row.nextElementSibling || row.previousElementSibling;
+      row.remove();
+      if (sidebar.open) {
+        (next?.querySelector(".history-open") || byId("close-sidebar")).focus();
+        updateHistoryCount();
+      }
+    } catch (error) {
+      historyFeedback.textContent = error.message;
+      remove.disabled = false;
+    }
+  };
+  row.append(button, remove);
+  return row;
+}
+
+async function loadHistory() {
+  historyRequest?.abort();
+  const request = new AbortController();
+  historyRequest = request;
+  const start = historyList.childElementCount;
+  historyFeedback.textContent = "Loading sessions…";
+  historyMore.disabled = true;
+  try {
+    const items = await api("/history?offset=" + start, {signal: request.signal});
+    if (request.signal.aborted) return;
+    const rows = items.map(historyRow);
+    historyList.append(...rows);
+    if (start && rows.length) rows[0].querySelector(".history-open").focus();
+    historyMore.hidden = items.length < 30;
+    historyMore.textContent = "Load more";
+    updateHistoryCount();
+  } catch (error) {
+    if (request.signal.aborted) return;
+    historyFeedback.textContent = error.message;
+    historyMore.hidden = false;
+    historyMore.textContent = "Retry";
+  } finally {
+    if (!request.signal.aborted) historyMore.disabled = false;
+  }
+}
+
+menuButton.onclick = () => {
+  historyList.replaceChildren();
+  historyList.scrollTop = 0;
+  historyMore.hidden = true;
+  menuButton.setAttribute("aria-expanded", "true");
+  sidebar.showModal();
+  loadHistory();
+};
+byId("close-sidebar").onclick = () => sidebar.close();
+sidebar.addEventListener("close", () => {
+  historyRequest?.abort();
+  menuButton.setAttribute("aria-expanded", "false");
+});
+sidebar.addEventListener("click", event => {
+  if (event.target !== sidebar) return;
+  const bounds = sidebar.getBoundingClientRect();
+  if (event.clientX > bounds.right || event.clientY > bounds.bottom) sidebar.close();
+});
+historyMore.onclick = loadHistory;
 
 const linkedSession = new URLSearchParams(location.search).get("session");
 if (linkedSession && /^[a-f0-9]{32}$/.test(linkedSession)) openSession(linkedSession);

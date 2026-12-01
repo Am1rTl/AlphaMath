@@ -23,7 +23,7 @@ from itertools import zip_longest
 
 from generation_limits import NoSpareSlot, provider_slots, spare_proposal
 from search_queue import SearchQueue, SearchSettings
-from lean_server import LeanServerProcess
+from lean_server import LEAN_TIMEOUT, LeanServerProcess
 from llm_prompts import (
     formalize_llm,
     generate_refinements_llm,
@@ -189,6 +189,7 @@ class SearchManager:
         if session.status in {"running", "pausing"}:
             session.report["usage"] = session.budget.snapshot()
             session.report.update(costReports=session.budget.cost_reports, reportedCost=session.budget.cost_usd)
+        session.report["totalNodes"] = len(session.nodes)
         # Serialize nodes as flat dictionary for reliable restoration
         nodes_dump = {nid: asdict(n) for nid, n in session.nodes.items()}
         
@@ -247,6 +248,8 @@ class SearchManager:
             created_at=row[6]
         )
         
+        if session.status in {"running", "queued", "pausing", "paused"}:
+            self._recover_inconclusive_checks(session)
         if session.status == "completed" and "proofNode" not in session.report:
             for candidate in reversed(nodes.values()):
                 if candidate.status == "verified":
@@ -264,18 +267,21 @@ class SearchManager:
         """Get list of all sessions for sidebar history"""
         with closing(sqlite3.connect(DB_PATH)) as conn:
             cursor = conn.execute(
-                "SELECT id, substr(problem,1,51), status, created_at FROM sessions ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
+                "SELECT id, substr(problem,1,1024), status, created_at FROM sessions ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
                 (-1 if offset is None else 30, offset or 0)
             )
-            return [
-                {
-                    "id": r[0], 
-                    "problem": r[1][:50] + "..." if len(r[1]) > 50 else r[1], 
-                    "status": r[2],
-                    "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(r[3]))
-                } 
-                for r in cursor.fetchall()
-            ]
+            items = []
+            for session_id, problem, status, created_at in cursor:
+                summary = problem[:50] + "..." if len(problem) > 50 else problem
+                declaration = re.search(r"^\s*(?:theorem|lemma)\s+([^\s(:{\[]+)", problem, re.MULTILINE)
+                items.append({
+                    "id": session_id,
+                    "problem": summary,
+                    "title": declaration.group(1) if declaration else summary,
+                    "status": status,
+                    "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(created_at)),
+                })
+            return items
 
     def delete_session(self, session_id: str) -> bool:
         """Delete a session from DB and memory"""
@@ -553,6 +559,8 @@ class SearchManager:
         if (limit and attempt >= limit) or not session.budget.max_calls:
             return False
         goals = [n for n in session.nodes.values() if n.goal_state and n.status != "verified"]
+        if not goals and session.nodes[session.root_id].proposals:
+            goals = [session.nodes[session.root_id]]
         if not goals:
             # A header rejected by Lean cannot be fixed by retrying proof tactics.
             return False
@@ -704,8 +712,11 @@ class SearchManager:
                 plan += f"\nIndependent proposal {index}: " + alternatives[(index - 1) % len(alternatives)]
             token = spare_proposal.set(bool(index))
             try:
-                return generate_next_tactic(node.goal_state or node.details, node.lean_code,
-                                            hints=retrieved_hints, plan=plan)
+                generated = generate_next_tactic(node.goal_state or node.details, node.lean_code,
+                                                 hints=retrieved_hints, plan=plan)
+                # Retry bookkeeping belongs to the verifier, not the model response.
+                return [{key: item[key] for key in ("idea", "tactic") if key in item}
+                        if isinstance(item, dict) else item for item in generated]
             finally:
                 spare_proposal.reset(token)
 
@@ -750,6 +761,65 @@ class SearchManager:
                 result.setdefault(tactic.strip(), proposal)
         return result
 
+    @staticmethod
+    def _clean_tactic(tactic):
+        # Remove accidental zero-width spaces splitting identifiers in plain tactic code.
+        # Leave literals, quotations and comments verbatim.
+        if "\u200b" not in tactic or any(token in tactic for token in ('"', "'", "`", "«", "--", "/-")):
+            return tactic
+        return re.sub(r"(?<=\w)\u200b+(?=\w)", "", tactic)
+
+    def _recover_inconclusive_checks(self, session):
+        for leaf in session.nodes.values():
+            if leaf.status != "rejected" or not leaf.parent_id:
+                continue
+            parent = session.nodes[leaf.parent_id]
+            prefix = parent.lean_code + "\n"
+            if not leaf.lean_code.startswith(prefix):
+                continue
+            tactic = "\n".join(line.removeprefix("  ") for line in leaf.lean_code[len(prefix):].splitlines())
+            proposal = {"idea": leaf.name, "tactic": tactic}
+            if leaf.details == LEAN_TIMEOUT:
+                leaf.status = "timed_out"
+                proposal["_leanRetries"] = ["check"]
+                if tactic in parent.tried:
+                    parent.tried.remove(tactic)
+            elif leaf.details == "expected token" and self._clean_tactic(tactic) != tactic:
+                proposal["tactic"] = self._clean_tactic(tactic)
+            else:
+                continue
+            if proposal["tactic"] in parent.tried or proposal["tactic"] in self._proposals(parent.proposals):
+                continue
+            parent.proposals.append(proposal)
+            parent.status = "pending"
+            ancestor = parent
+            while ancestor.parent_id:
+                ancestor = session.nodes[ancestor.parent_id]
+                if ancestor.status == "failed":
+                    ancestor.status = "expanded"
+            session.logs.append(_log_entry(f"Recovered candidate for Lean recheck: {leaf.name}", "system"))
+
+    def _check_with_retry(self, session, node, stage, limit, check):
+        remaining = session.budget.remaining()
+        result = check(min(limit, remaining))
+        if result[0] or result[1] != LEAN_TIMEOUT or session.stop_event.is_set():
+            return result
+        proposal = node.proposals[0]
+        if isinstance(proposal, str):
+            proposal = node.proposals[0] = {"tactic": proposal}
+        retried = proposal.setdefault("_leanRetries", [])
+        if stage in retried:
+            return result
+        retried.append(stage)
+        session.logs.append(_log_entry(f"Lean {stage} timed out after {min(limit, remaining):.1f}s; retry scheduled.", "warning"))
+        # At a round deadline the proposal and retry marker survive the checkpoint.
+        remaining = session.budget.remaining()
+        max_attempts = session.report.get("maxAttempts", 1)
+        another_attempt = not max_attempts or session.report.get("attempt", 1) < max_attempts
+        if remaining < min(limit, session.budget.max_seconds) and another_attempt:
+            raise BudgetExceeded("Deferring Lean retry to the next attempt")
+        return check(min(limit, remaining))
+
     def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))
         
@@ -790,13 +860,20 @@ class SearchManager:
             return
 
         # 2. Проверка кандидатов
-        created_children = any(session.nodes[c].status not in {"failed", "rejected"} for c in node.children)
+        created_children = any(session.nodes[c].status not in {"failed", "rejected", "timed_out"} for c in node.children)
         proposals = self._proposals(candidates)
         eligible = [t for t in proposals if is_root_formalization or local_result or t not in node.tried]
         node.proposals = [proposals[t] for t in eligible[:session.beam_width]]
         while node.proposals:
+            if session.pause_requested.is_set():
+                return
             proposal = node.proposals[0]
             candidate = (proposal["tactic"] if isinstance(proposal, dict) else proposal).strip()
+            if not is_root_formalization:
+                candidate = self._clean_tactic(candidate)
+                if candidate in node.tried:
+                    node.proposals.pop(0)
+                    continue
             idea = proposal.get("idea") if isinstance(proposal, dict) else None
             label = idea.strip()[:180] if isinstance(idea, str) and idea.strip() else candidate[:100]
             if session.stop_event.is_set():
@@ -824,8 +901,11 @@ class SearchManager:
             verify_timeout = 90.0 if is_root_formalization else 60.0
             
             # Проверяем verification_code, но сохраняем storage_code
-            success, msg, new_goal_state = local_result or session.lean.verify(verification_code, timeout=min(verify_timeout, session.budget.remaining()))
-            
+            success, msg, new_goal_state = local_result or self._check_with_retry(
+                session, node, "check", verify_timeout,
+                lambda timeout: session.lean.verify(verification_code, timeout=timeout))
+            if session.stop_event.is_set():
+                return
 
             if success and is_root_formalization and not new_goal_state.strip():
                 node.proposals.pop(0)
@@ -839,12 +919,18 @@ class SearchManager:
                     ancestor = node
                     while ancestor.parent_id != session.root_id:
                         ancestor = session.nodes[ancestor.parent_id]
-                    audited, report = session.lean.audit(storage_code, ancestor.lean_code,
-                                                        session.budget.remaining())
+                    audited, report = self._check_with_retry(session, node, "audit", 90.0,
+                            lambda timeout: session.lean.audit(storage_code, ancestor.lean_code, timeout))
                     if not audited:
                         node.proposals.pop(0)
                         node.tried.append(candidate)
-                        session.logs.append(_log_entry(f"Axiom audit failed: {report}", "warning"))
+                        if report == LEAN_TIMEOUT:
+                            leaf = SearchNode(id=_node_id(), parent_id=node.id, depth=node.depth + 1,
+                                              name=label, details="Proof audit timed out on retry.",
+                                              status="timed_out", probability=0, lean_code=storage_code)
+                            session.nodes[leaf.id] = leaf
+                            node.children.append(leaf.id)
+                        session.logs.append(_log_entry(f"Axiom audit: {report}", "warning"))
                         continue
                     session.report.update(statement=ancestor.lean_code, axioms=report)
                 child_status = "verified" if is_complete else "pending"
@@ -903,12 +989,13 @@ class SearchManager:
                 # [FIX] Логируем конкретную ошибку от Lean, чтобы видеть причину в UI
                 if not is_root_formalization:
                     rejected = SearchNode(id=_node_id(), parent_id=node.id, depth=node.depth + 1,
-                                          name=label, details=msg, status="rejected", probability=0,
+                                          name=label, details=msg, status="timed_out" if msg == LEAN_TIMEOUT else "rejected", probability=0,
                                           lean_code=storage_code)
                     session.nodes[rejected.id] = rejected
                     node.children.append(rejected.id)
                 error_preview = msg.replace('\n', ' ')[:200]
-                session.logs.append(_log_entry(f"   -> Compile fail: {error_preview}", "warning"))
+                message = "Lean retry timed out" if msg == LEAN_TIMEOUT else f"Lean rejected step: {error_preview}"
+                session.logs.append(_log_entry(f"{message} · {label[:80]}", "warning"))
 
             node.proposals.pop(0)
             if not is_root_formalization and not local_result:
@@ -920,7 +1007,7 @@ class SearchManager:
         else:
             node.status = "failed"
             if is_root_formalization:
-                session.logs.append(_log_entry("All formalization attempts failed. Check 'Compile fail' logs above.", "error"))
+                session.logs.append(_log_entry("Lean did not accept a formal statement. See the check diagnostics above.", "error"))
 
 
     def _select_node(self, session: SearchSession) -> Optional[SearchNode]:
@@ -929,7 +1016,7 @@ class SearchManager:
             return None
         node = root
         while node.status == "expanded":
-            children = [session.nodes[cid] for cid in node.children if session.nodes[cid].status not in {"failed", "rejected"}]
+            children = [session.nodes[cid] for cid in node.children if session.nodes[cid].status not in {"failed", "rejected", "timed_out"}]
             if children:
                 node = max(children, key=lambda child: (self._uct_value(node, child), child.value))
             else:
@@ -940,7 +1027,7 @@ class SearchManager:
         return node if node.status in {"pending", "verified"} else None
 
     def _uct_value(self, parent: SearchNode, child: SearchNode, c: float = 1.4) -> float:
-        if child.status in {"failed", "rejected"}:
+        if child.status in {"failed", "rejected", "timed_out"}:
             return float("-inf")
         if child.visits == 0:
             return float("inf")
@@ -968,7 +1055,7 @@ class SearchManager:
         if not compact:
             page["node"].update(details=node.details, leanCode=node.lean_code)
             page.update(sessionId=session.id, status=session.status, logs=session.logs[-40:],
-                        finalAnswer=session.final_answer, report=session.report)
+                        finalAnswer=session.final_answer, report={**session.report, "totalNodes": len(session.nodes)})
         return page
 
     def saved_graph_page(self, session_id, node_id=None, offset=0, compact=False):

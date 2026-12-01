@@ -77,6 +77,7 @@ def generate_next_tactic(
 
     Return JSON with a "tactics" array of objects. Each object has "idea" (a short
     mathematical description) and "tactic" (one executable next step in Lean).
+    Use plain Lean source with no Markdown fences or invisible characters in identifiers.
     Order proposals by promise. Use the empty array if no sound step is apparent.
     """
     response = _client().chat_json(
