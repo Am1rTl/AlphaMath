@@ -30,6 +30,9 @@ label { display: block; margin-bottom: .45rem; }
 input { width: 100%; max-width: 23rem; padding: .65rem .75rem; background: #fbfcfa; border: 1px solid #aebcb6; color: #172e35; border-radius: .38rem; font: inherit; }
 button { font: inherit; font-weight: 650; color: white; background: #12695e; border: 0; border-radius: .4rem; padding: .7rem 1.15rem; cursor: pointer; }
 button:hover { background: #10584f; }
+button.secondary { color: #12695e; background: #edf5f1; }
+button.secondary:hover { background: #dfede6; }
+.session-call-limit { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 :focus-visible { outline: 3px solid #248572; outline-offset: 3px; }
 footer { display: flex; align-items: center; gap: 1rem; }
 @media (max-width: 540px) {

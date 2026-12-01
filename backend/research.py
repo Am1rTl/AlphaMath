@@ -10,6 +10,11 @@ class BudgetExceeded(Exception):
     pass
 
 
+class ModelCallLimitExceeded(BudgetExceeded):
+    def __init__(self):
+        super().__init__("Model call limit reached")
+
+
 @dataclass
 class SearchBudget:
     max_nodes: int = 128
@@ -38,13 +43,17 @@ class SearchBudget:
             raise BudgetExceeded(f"Only {timeout:.0f}s left in this attempt; deferring model requests (need {minimum_time:.0f}s)")
         with self._counter_lock:
             if self.calls >= self.max_calls:
-                raise BudgetExceeded("Model call limit reached")
+                raise ModelCallLimitExceeded()
             self.calls += 1
         return timeout
 
     def calls_left(self):
         with self._counter_lock:
             return self.max_calls - self.calls
+
+    def set_max_calls(self, max_calls):
+        with self._counter_lock:
+            self.max_calls = max_calls
 
     def record_usage(self, tokens, cost):
         with self._counter_lock:

@@ -18,7 +18,7 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 DB_PATH = Path(os.getenv("ALPHAMATH_DB", BASE_DIR / "mathag.db"))
 
 from openrouter_client import OpenRouterError, PermanentProviderError, TransientProviderError, default_model
-from research import BudgetExceeded, SearchBudget, active_budget
+from research import BudgetExceeded, ModelCallLimitExceeded, SearchBudget, active_budget
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
 
@@ -547,6 +547,22 @@ class SearchManager:
         with self._sessions_lock:
             return self.sessions.get(session_id) or self._load_session_from_db(session_id)
 
+    def update_call_limit(self, session, max_calls):
+        with session.control_lock:
+            if session.deleted or session.status not in {"queued", "running", "pausing", "paused"}:
+                raise ValueError(f"Cannot change the model call limit for a session with status {session.status}")
+            usage = session.report.get("usage")
+            if not isinstance(usage, dict):
+                raise ValueError("This session has no model call budget")
+            # Save the limit immediately without inspecting the nodes that the
+            # running search may be editing. Checkpoints take the same lock.
+            with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+                conn.execute("UPDATE sessions SET metadata = json_set(metadata, '$.usage.callsLimit', ?) WHERE id = ?",
+                             (max_calls, session.id))
+            session.budget.set_max_calls(max_calls)
+            session.report["usage"] = dict(usage, callsLimit=max_calls)
+            return session.status
+
     def update_search(self, session, command, model=None, reasoning_effort=None, service_tier=None):
         with session.control_lock:
             if command == "model" and session.status in {"running", "pausing", "paused", "queued"}:
@@ -841,6 +857,9 @@ class SearchManager:
                     models[future] = node
 
                 def refill_models():
+                    nonlocal blocked_model
+                    if isinstance(blocked_model, ModelCallLimitExceeded) and session.budget.calls_left() > 0:
+                        blocked_model = None
                     if (blocked_model or deferred_retry or session.status != "running"
                             or self.queue.has_ready_waiter()):
                         return

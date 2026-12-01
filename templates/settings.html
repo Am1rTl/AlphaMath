@@ -55,6 +55,12 @@
           {% endfor %}
         </div>
         <p>Use 0 for unlimited attempts. Each attempt can incur provider charges.</p>
+        {% if session_id %}
+        <div class="session-call-limit">
+          <button type="button" class="secondary" id="apply-call-limit" data-session="{{ session_id }}">Apply model-call limit to this search</button>
+          <span role="status" id="call-limit-feedback"></span>
+        </div>
+        {% endif %}
       </section>
       <footer><button type="submit">Save settings</button><span role="status" id="settings-feedback"></span></footer>
     </form>

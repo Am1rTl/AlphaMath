@@ -150,6 +150,27 @@ class TestProofAPI(unittest.TestCase):
         self.assertEqual(response.get_json(), {"status": "completed"})
         self.manager.stop_session.assert_called_once_with("example")
 
+    def test_call_limit_control_targets_the_selected_search(self):
+        path = "/api/session/example/control"
+        for value in (None, True, 0, "50", 100001):
+            with self.subTest(value=value):
+                response = self.client.post(path, json={"command": "call-limit", "maxCalls": value})
+                self.assertEqual(response.status_code, 422)
+        self.manager.update_call_limit.assert_not_called()
+
+        payload = {"command": "call-limit", "maxCalls": 50}
+        self.manager.get_session.return_value = None
+        self.assertEqual(self.client.post(path, json=payload).status_code, 404)
+        task = SimpleNamespace(status="running")
+        self.manager.get_session.return_value = task
+        self.manager.update_call_limit.return_value = "running"
+        response = self.client.post(path, json=payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"status": "running", "maxCalls": 50})
+        self.manager.update_call_limit.assert_called_once_with(task, 50)
+        self.manager.update_call_limit.side_effect = ValueError("Completed search")
+        self.assertEqual(self.client.post(path, json=payload).status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()

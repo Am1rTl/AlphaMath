@@ -185,7 +185,9 @@ function showResources(data) {
     } else if (search && !search.readyLean && !search.checksInFlight && search.modelInFlight) {
       detail = "Lean is waiting for candidates from the model.";
     } else if (hasCallCounts && usage.calls >= usage.callsLimit) {
-      detail = "Model call budget reached for this attempt.";
+      detail = search?.modelInFlight
+        ? `Model call budget reached. ${search.modelInFlight} requests are still in flight for this search.`
+        : "Model call budget reached for this attempt.";
     }
   }
   byId("search-resource-detail").textContent = detail;

@@ -5,6 +5,7 @@ const resources = document.getElementById("resource-counts");
 const leanReuse = document.getElementById("lean-reuse-counts");
 const leanLimit = document.getElementById("maxConcurrentLean");
 const leanHelp = document.getElementById("lean-concurrency-help");
+const applyCallLimit = document.getElementById("apply-call-limit");
 
 function showActivity(data) {
   counts.textContent = `${data.queue.running} running · ${data.queue.queued} queued`;
@@ -39,7 +40,7 @@ document.addEventListener("visibilitychange", refreshActivity);
 form.addEventListener("submit", async event => {
   event.preventDefault();
   const settings = Object.fromEntries(Array.from(new FormData(form), ([key, value]) => [key, Number(value)]));
-  const submit = form.querySelector("button");
+  const submit = form.querySelector('button[type="submit"]');
   submit.disabled = true;
   try {
     const response = await fetch("/api/settings", {
@@ -53,5 +54,27 @@ form.addEventListener("submit", async event => {
     feedback.textContent = error.message;
   } finally {
     submit.disabled = false;
+  }
+});
+
+applyCallLimit?.addEventListener("click", async () => {
+  const input = document.getElementById("maxCalls");
+  if (!input.reportValidity()) return;
+  const output = document.getElementById("call-limit-feedback");
+  applyCallLimit.disabled = true;
+  output.textContent = "";
+  try {
+    const response = await fetch(`/api/session/${applyCallLimit.dataset.session}/control`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({command: "call-limit", maxCalls: input.valueAsNumber}),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || response.statusText);
+    output.textContent = `This search now allows ${data.maxCalls} model calls per attempt.`;
+  } catch (error) {
+    output.textContent = error.message;
+  } finally {
+    applyCallLimit.disabled = false;
   }
 });

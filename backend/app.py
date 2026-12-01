@@ -23,6 +23,7 @@ from lean_limits import lean_slots
 from research import BudgetExceeded, SearchBudget, active_budget
 from llm_prompts import formalize_problem_statement
 from search_manager import SearchManager
+from search_queue import MAX_MODEL_CALLS_PER_ATTEMPT
 from lean_statement import StatementValidationError, looks_like_lean_statement, parse_lean_statement
 
 load_dotenv()
@@ -316,6 +317,18 @@ def control_session(session_id: str):
     if not isinstance(data, dict) or not isinstance(data.get("command"), str):
         return jsonify({"error": "A control command is required"}), 422
     command = data["command"].lower()
+    if command == "call-limit":
+        max_calls = data.get("maxCalls")
+        if type(max_calls) is not int or not 1 <= max_calls <= MAX_MODEL_CALLS_PER_ATTEMPT:
+            return jsonify({"error": f"maxCalls must be an integer from 1 to {MAX_MODEL_CALLS_PER_ATTEMPT}"}), 422
+        session = search_manager.get_session(session_id)
+        if session is None:
+            return jsonify({"error": "Session not found"}), 404
+        try:
+            status = search_manager.update_call_limit(session, max_calls)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 409
+        return jsonify({"status": status, "maxCalls": max_calls})
     if command in {"pause", "resume", "model", "adaptive"}:
         if command == "model" and not valid_model(data.get("model")):
             return jsonify({"error": "Invalid model ID"}), 422

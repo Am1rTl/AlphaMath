@@ -8,11 +8,36 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from openrouter_client import OpenRouterClient
-from research import SearchBudget
+from research import ModelCallLimitExceeded, SearchBudget
 from search_manager import SearchManager
 
 
 class TestSessionControls(unittest.TestCase):
+    def test_change_live_call_limit_preserves_spent_calls_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("search_manager.DB_PATH", Path(tmp) / "test.db"):
+            manager = SearchManager(Path(tmp))
+            with patch.object(manager, "_start_worker"):
+                task = manager.create_session("theorem sample : True := by", budget=SearchBudget(max_calls=1))
+            task.status = "running"
+            task.budget.before_model()
+            manager._save_session_to_db(task)
+
+            with patch.object(manager, "_write_session", side_effect=AssertionError("Concurrent tree write")):
+                self.assertEqual(manager.update_call_limit(task, 3), "running")
+            self.assertEqual(task.budget.calls_left(), 2)
+            self.assertEqual(task.report["usage"]["callsLimit"], 3)
+
+            restored = SearchManager(Path(tmp)).get_session(task.id)
+            self.assertEqual(restored.report["usage"]["callsLimit"], 3)
+            self.assertEqual(restored.report["usage"]["calls"], 1)
+            self.assertEqual(restored.root_id, task.root_id)
+
+            task.budget.before_model()
+            manager.update_call_limit(task, 1)
+            with self.assertRaises(ModelCallLimitExceeded):
+                task.budget.before_model()
+            self.assertEqual(task.budget.snapshot()["calls"], 2)
+
     def test_freeze_and_resume_after_restart_with_different_model(self):
         entered = threading.Event()
         release = threading.Event()

@@ -254,6 +254,47 @@ class TestParallelTactics(unittest.TestCase):
         self.assertEqual(session.nodes[ready.children[0]].name, "ready")
         self.assertEqual(session.lean.verify.call_count, 2)
 
+    def test_increasing_call_limit_reopens_budget_blocked_frontier(self):
+        manager = SearchManager.__new__(SearchManager)
+        manager._save_session_to_db = Mock()
+        manager.queue = Mock()
+        manager.queue.has_ready_waiter.return_value = False
+        root = SearchNode("root", None, 0, "root", "", "expanded", 1, children=["saved", "open"])
+        header = "theorem t : True := by"
+        saved = SearchNode("saved", "root", 2, "saved", "", "pending", 1,
+                           lean_code=header, proposals=["saved_step"])
+        opened = SearchNode("open", "root", 2, "open", "", "pending", 1,
+                            lean_code=header, goal_state="⊢ True")
+        budget = SearchBudget(max_calls=1, calls=1)
+        session = SearchSession("s", "", "running", root_id="root", budget=budget, lean=Mock(),
+                                nodes={node.id: node for node in (root, saved, opened)})
+        generated = threading.Event()
+
+        def propose(_session, node, *_args):
+            self.assertIs(node, opened)
+            budget.before_model()
+            generated.set()
+            return ["open_step"]
+
+        def verify(text, timeout):
+            if text.endswith("saved_step"):
+                self.assertTrue(generated.wait(5))
+            return False, "Invalid tactic", ""
+
+        def raise_limit_after_the_block(_session, models, checks, *_args):
+            if checks and not models:
+                budget.set_max_calls(2)
+
+        session.lean.verify.side_effect = verify
+        with patch.object(manager, "_request_tactics", side_effect=propose) as request, \
+                patch.object(manager, "_record_search_activity", side_effect=raise_limit_after_the_block), \
+                patch("search_manager.provider_slots", GenerationSlots(1)), \
+                patch("search_manager.lean_slots", LeanSlots(1)):
+            self.assertEqual(manager._expand_frontier(session, saved, set(), None), (True, None))
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(budget.calls, 2)
+        self.assertEqual(session.lean.verify.call_count, 2)
+
     def test_spare_call_yields_to_an_ordinary_waiter(self):
         slots = GenerationSlots(1)
         with ThreadPoolExecutor(max_workers=1) as pool, slots.slot():
