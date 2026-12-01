@@ -1,131 +1,92 @@
-# 🧠 AlphaMath (MathAG)
+# AlphaMath (MathAG)
 
-<div align="center">
-  <img src="https://img.shields.io/badge/python-3.10+-blue.svg" alt="Python Version">
-  <img src="https://img.shields.io/badge/Lean-4-purple.svg" alt="Lean 4">
-  <img src="https://img.shields.io/badge/AI-Neuro--Symbolic-red.svg" alt="Neuro-Symbolic AI">
-</div>
+> [Документация на русском](README.ru.md)
 
-<br/>
+AlphaMath is an experimental Lean 4 proof-search assistant. A language model proposes statements and tactics, the search manager explores alternatives, and Lean checks the accumulated source. The web interface exposes open goals, rejected steps, resource use, and any audited proof it finds.
 
-> 🇷🇺 **Русская версия:** Подробное описание проекта на русском языке доступно в [README.ru.md](README.ru.md).
+The project explores combining language models with a formal verifier. It does not reproduce AlphaProof's training system or establish comparable performance. The included benchmark contains four fixed lemmas, so it is a smoke test rather than evidence of general research capability.
 
-AlphaMath (also known as MathAG) is an open-source implementation of a **Neuro-Symbolic AI agent**, architecturally inspired by Google DeepMind's **AlphaProof**.
+## What a result means
 
-It is designed to solve complex mathematical problems by combining the "intuition" of Large Language Models (LLMs) with the strict, absolute mathematical rigor of formal verifiers (**Lean 4**).
+The result panel separates two outputs:
 
-Unlike standard chatbots that hallucinate or guess answers, AlphaMath operates on the principle of **provability over probability**. Not a single line of the answer is shown to the user until it is formally proven to be true.
+- **Verified Lean proof:** the exact Lean source that passed independent replay and an axiom audit for the selected statement. Copy the source or use **Download .lean**.
+- **Model explanation:** generated prose that is not checked by Lean. It can contain mistakes even when the formal proof is correct.
 
-## 🚀 Key Features
+Verification applies to the exact formal statement, definitions, types, and assumptions. Proving `P → P` does not prove `P`. When starting with natural language, review the proposed formal statement before starting the search; checking that it expresses the intended problem remains a separate task.
 
-*   **Monte Carlo Tree Search (MCTS):** Uses best-first search strategies to explore different proof tactics, balancing exploration and exploitation just like a chess engine.
-*   **Formal Verification:** Every LLM-generated tactic is compiled and verified in the background by Lean 4.
-*   **Self-Correction (Reflexion):** When Lean throws an error, the system feeds the error message back to the LLM to analyze the mistake and propose a fix.
-*   **RAG over Mathlib:** Utilizes Vector Embeddings (`sentence-transformers`) to retrieve relevant lemmas from Mathlib (tens of thousands of theorems) based on the context of the current goal.
-*   **Web Interface:** A responsive Flask/JS/D3 frontend to visually monitor the search tree and the agent's thought process in real-time.
+The final audit permits only `propext`, `Classical.choice`, and `Quot.sound`. Proof holes and additional axioms are rejected. **Verification details** shows the axiom report, project Lean toolchain, pinned Mathlib revision, and source SHA-256. These environment values record project configuration, not an attestation of the installed binaries. The proof is saved and made available before optional explanation generation finishes. Explanation failures do not discard the proof.
 
----
+Audit evidence records the checks performed by this application. A source hash detects a mismatch with the saved source; it is not itself a proof certificate. Verification trusts Lean, imported libraries, and the handling of compiler diagnostics. The process sandbox limits system access; it does not independently establish soundness for arbitrary adversarial Lean metaprograms.
 
-## 🏗 Architecture & Reasoning Loop
+Older records without the new audit evidence remain visible as **Saved result**. A historical `completed` status or generated explanation alone is not presented as an audited downloadable proof. The Koblitz statement in the repository is a research target; a formal statement or a long search is not evidence that the conjecture has been proved. Exhausting a search budget does not disprove a statement.
 
-The system is built as an autonomous, self-correcting agent.
+## Implementation
 
-```mermaid
-graph TD
-    User[User] -->|1. Problem Statement| API[Flask API Interface]
-    API -->|2. Session Init| SM[Search Manager / MCTS]
+| Component | Current behavior |
+| --- | --- |
+| Search | A tactic tree with UCT branch selection, visit counts, and local goal-progress scoring |
+| Verification | Each candidate runs in a fresh Lean process; a completed source receives independent replay and axiom checking |
+| Mathlib retrieval | Local name/statement index; semantic retrieval when a cached embedding model is available, with text retrieval as fallback |
+| Scheduling | Shared model and Lean concurrency limits, per-attempt budgets, pause/resume/stop, and persisted retries |
+| Persistence | SQLite sessions, tree nodes, logs, settings, and proof audit evidence |
+| Frontend | Vanilla JavaScript, virtualized tree rows, and a Canvas graph |
 
-    subgraph "The Reasoning Loop"
-        direction TB
-        SM -->|3. Request Strategy| Tree[Search Tree]
+Search paths store cumulative Lean source. Verification replays that source rather than retaining an incremental LSP proof state. See [how it works](docs/how-it-works.md) for the current architecture and trust boundaries.
 
-        %% Intuitive Block
-        Tree -.->|Context/Goal| RAG[RAG: Mathlib Memory]
-        RAG -->|Relevant Theorems| LLM_G["LLM: Tactic Generator"]
-        LLM_G -->|Tactic Hypothesis| Executor
+## Setup
 
-        %% Logical Block
-        Executor[Executor] -->|Tactic Code| Lean[Lean 4: Verifier]
-        Lean -->|Result| Verdict{Check}
+Requirements:
 
-        %% Branching
-        Verdict -->|✅ Success| Update[Update Tree: New Goal]
-        Verdict -->|❌ Error| Reflexion["LLM: Self-Correction"]
-
-        Reflexion -->|Analyze Error| LLM_G
-        Update -->|Return Control| SM
-    end
-
-    SM -->|4. Finalization| DB[(Session Database)]
-    DB -->|5. Visualization| UI[Web Interface]
-```
-
----
-
-## 📂 Repository Structure
-
-*   `backend/` - Flask API, OpenRouter client wrapper, MCTS search manager, and RAG/LLM logic.
-*   `Lean/` - Configuration and environment for the Lean 4 formal verifier.
-*   `static/` & `templates/` - Vanilla JS, CSS, and HTML for the frontend web interface and D3 tree visualization.
-*   `docs/` - Detailed documentation, setup instructions, and changelogs.
-*   `tests/` - Python unit tests.
-
----
-
-## ⚙️ Prerequisites & Setup
-
-1.  **Python 3.10+**
-2.  **Lean 4:** Check `docs/LEAN_SETUP.md` for proper installation of Lean 4 and Elan.
-3.  **OpenRouter API Key:** Required for LLM access (reasoning models recommended).
-
-### Installation
+- Python 3.10+ and the packages in `requirements.txt`.
+- The Lean toolchain pinned in `Lean/lean-toolchain` and Mathlib dependencies pinned in `Lean/lake-manifest.json`.
+- Linux with Bubblewrap (`bwrap`), util-linux (`prlimit`), and enabled user namespaces. Candidate execution requires this isolation environment.
+- A configured model provider for formalization, new tactic generation, and explanations. Local tactics can solve some inputs without a model call.
 
 ```bash
-# Clone the repository
-git clone <your-repo-url>
-cd <repo-name>
-
-# Setup Python virtual environment
+git clone https://github.com/Am1rTl/AlphaMath.git
+cd AlphaMath
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-
-# Setup environment variables
 cp .env.example .env
-# Edit .env and add your OPENROUTER_API_KEY
 ```
 
-### Running the Application
+Configure `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` in `.env`. Prepare Lean/Mathlib using [the setup instructions](docs/LEAN_SETUP.md), then start the application:
 
 ```bash
-# Start the Flask backend (serves both UI and API)
 python backend/app.py
 ```
 
-The application will be available at `http://localhost:5000`.
+Open `http://localhost:5000`. For a shared service, use the authentication and deployment settings in [deploy/README.md](deploy/README.md). Run one application worker with multiple HTTP threads so queues and concurrency controls share one process.
 
----
+## Use the proof explorer
 
-## 📚 Documentation
+1. Enter a natural-language problem, or a single Lean theorem/lemma/example header ending in `:= by` with optional imports.
+2. For natural language, inspect the proposed formal statement, edit assumptions or quantifiers as needed, and select **Prove reviewed statement**.
+3. Inspect the tree and graph. **Open** means Lean accepted a partial step with goals remaining; **Rejected** contains the diagnostic for a rejected candidate. **Timed out** and **Exhausted** do not imply the theorem is false.
+4. Use **Pause**, **Resume**, or **Stop task** to control the search. Settings govern shared parallelism and budgets for new searches. A maximum-attempt count of zero allows continued attempts and continued provider usage.
+5. When a proof passes audit, read or download its exact source in **Proof result**. The optional model explanation appears separately.
 
-For more in-depth details, check the `docs/` folder:
-*   [LEAN_SETUP.md](docs/LEAN_SETUP.md) - Instructions to correctly configure Lean 4.
-*   [SYNTAX_FIX_INSTRUCTIONS.md](docs/SYNTAX_FIX_INSTRUCTIONS.md) - Guidelines for Lean syntax resolutions.
-*   [CHANGELOG.md](docs/CHANGELOG.md) - Project history and updates.
+The graph API returns a nullable `proof` object containing `nodeId`, `statement`, `leanCode`, `axioms`, source digest, and environment metadata when recorded evidence matches the saved source. `GET /api/session/<id>/proof` downloads that source. `finalAnswer` remains available for existing clients as the generated explanation or legacy fallback; it is not a verification flag.
 
----
+## Reproducible checks
 
-## 🤝 Workflow Example
+```bash
+python -m unittest discover -s tests -v
+node --test tests/test_proof_result.mjs
+python benchmarks/run.py
+```
 
-1. Open `http://localhost:5000` to load the AlphaMath interface.
-2. Enter a theorem (e.g., *Prove that if n is even, then n+2 is also even*) and press **PROVE**.
-3. The UI sends a `POST /api/session` request, and the backend begins a best-first (beam-like) search loop.
-4. The RAG system identifies the mathematical definition of "even".
-5. The agent formulates a hypothesis, generates Lean tactics, and verifies them step-by-step.
-6. The D3 tree dynamically visualizes the success, failures, and reflexions until the `Goals accomplished` state is reached.
+The Python suite includes tests that require a working Lean sandbox; inspect reported skips. The JavaScript tests use Node's built-in test runner and add no frontend dependencies. The benchmark runs four fixed SAT/arithmetic lemmas through the production manager in a temporary database. Add `--model` to permit configured provider calls. It reports proof count, versions, runtime, calls, and available usage data; it is not a comprehensive solver evaluation.
 
----
+To replay a downloaded proof independently, use the same repository revision and pinned Lean/Mathlib environment, then run `lake env lean /absolute/path/to/proof.lean` from `Lean/`. Compare the file's SHA-256 and recorded axiom report with the result panel.
 
-<div align="center">
-  <i>"Replacing probabilistic guessing with mathematically proven truth."</i>
-</div>
+## Repository map
+
+- `backend/`: Flask API, search, model client, scheduling, and Lean integration.
+- `Lean/`: pinned proof environment and project definitions.
+- `static/`, `templates/`: proof explorer UI.
+- `tests/`, `benchmarks/`: regression tests and fixed benchmark cases.
+- `research/`: research statements and supporting work.
+- `docs/`: architecture, setup, and change history.

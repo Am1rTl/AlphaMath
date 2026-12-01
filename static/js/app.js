@@ -1,4 +1,5 @@
 import {ProofTree} from "./proof-tree.js";
+import {ProofResult} from "./proof-result.js";
 const byId = id => document.getElementById(id);
 const input = byId("problem-input");
 const solve = byId("solve-button");
@@ -20,6 +21,7 @@ function generationOptionsChanged(report) {
 const pauseTask = byId("pause-task");
 const feedback = byId("task-feedback");
 const activeStatus = status => ["running", "pausing", "queued"].includes(status);
+const pendingExplanation = data => data?.report?.explanationStatus === "pending";
 let controlling = false;
 let modelsLoaded = false;
 modelInput.addEventListener("focus", async () => {
@@ -35,6 +37,7 @@ modelInput.addEventListener("focus", async () => {
 });
 const proposals = byId("proposals");
 const tree = new ProofTree(byId("tree-wrapper"), id => navigate(id));
+const proofResult = new ProofResult(document);
 let session = null;
 let node = null;
 let offset = 0;
@@ -206,7 +209,7 @@ function show(data) {
   tree.pageSize = data.pageSize;
   tree.observe(data);
   byId("beam-indicator").textContent = data.report?.beamWidth ? "BRANCH LIMIT: " + data.report.beamWidth : "ADAPTIVE BRANCHING";
-  byId("tree-proof").hidden = !data.report?.proofNode;
+  byId("tree-proof").hidden = !data.proof?.nodeId;
   const step = data.node.stepCode || "";
   const description = data.node.description ?? data.node.name;
   byId("node-title").textContent = description || step || data.node.name;
@@ -221,8 +224,7 @@ function show(data) {
   byId("status-indicator").textContent = "STATUS: " + data.status.toUpperCase() +
     (data.report?.attempt > 1 ? " · ATTEMPT " + data.report.attempt : "");
   byId("phase-indicator").textContent = data.report?.reason || data.logs.at(-1)?.message || "";
-  byId("final-answer").textContent = [data.finalAnswer, data.report?.axioms].filter(Boolean).join("\n\n")
-    || (data.status === "running" ? "Searching…" : "No proof recorded.");
+  proofResult.show(data, session);
   solve.disabled = starting;
 }
 
@@ -248,7 +250,7 @@ async function refresh() {
     if (response.status === 304 && page) {
       showRetry(page);
       tree.tick();
-      if (activeStatus(page.status) || page.status === "paused") timer = setTimeout(refresh, 2000);
+      if (activeStatus(page.status) || page.status === "paused" || pendingExplanation(page)) timer = setTimeout(refresh, 2000);
       return;
     }
     const data = await response.json();
@@ -269,7 +271,7 @@ async function refresh() {
     pageTag = response.headers.get("ETag");
     show(data);
     if (activeStatus(data.status)) tree.tick();
-    if (!activeStatus(data.status) && data.status !== "paused") return;
+    if (!activeStatus(data.status) && data.status !== "paused" && !pendingExplanation(data)) return;
   } catch (error) {
     if (ticket !== version || error.name === "AbortError") return;
     byId("phase-indicator").textContent = error.message;
@@ -311,7 +313,7 @@ function openSession(id) {
   byId("node-lean-code").textContent = "";
   byId("lean-panel").classList.add("hidden");
   showLogs([]);
-  byId("final-answer").textContent = "";
+  proofResult.show(null, id);
   byId("phase-indicator").textContent = "";
   byId("stop-task").hidden = pauseTask.hidden = applyModel.hidden = true;
   tree.reset(id);
@@ -356,7 +358,7 @@ byId("stop-task").onclick = () => controlTask("stop");
 applyModel.onclick = () => controlTask("model");
 pauseTask.onclick = () => controlTask(page?.status === "paused" ? "resume" : "pause");
 
-byId("tree-proof").onclick = () => page && navigate(page.report.proofNode);
+byId("tree-proof").onclick = () => page?.proof && navigate(page.proof.nodeId);
 document.addEventListener("visibilitychange", () => {
   cancelLoad();
   if (!document.hidden) refresh();

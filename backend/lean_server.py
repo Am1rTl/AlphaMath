@@ -6,9 +6,11 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from lean_limits import lean_slots
+from lean_statement import parse_lean_statement, StatementValidationError
 
 
 LEAN_TIMEOUT = "Lean check timed out"
@@ -108,19 +110,23 @@ class LeanServerProcess:
         return True, "Proof complete", ""
 
     def audit(self, source, header, timeout):
-        # Give an anonymous example a name in the independent replay.
-        decl = re.search(r"^(theorem|lemma|example)\s+", header, re.MULTILINE)
-        if not decl or not source.startswith(header):
+        try:
+            statement = parse_lean_statement(header)
+        except StatementValidationError as exc:
+            return False, f"Invalid selected statement: {exc}"
+        # The replay must extend the exact reviewed header, never just a matching
+        # declaration name or an earlier theorem in a multi-declaration file.
+        if not source.startswith(statement.source + "\n"):
             return False, "Proof does not extend the selected statement"
-        if decl[1] == "example":
-            name = "AlphaMathAuditedExample"
-            source = source[:decl.start()] + "theorem " + name + " " + source[decl.end():]
+        if statement.kind == "example":
+            name = "AlphaMathAuditedExample_" + uuid.uuid4().hex
+            source = (source[:statement.declaration_start] + "theorem " + name
+                      + source[statement.declaration_end:])
+            reference = name
         else:
-            ident = re.match(r"[\w.']+", header[decl.end():])
-            if not ident:
-                return False, "Cannot identify declaration for axiom audit"
-            name = ident[0]
-        ok, message, goals = self.verify(source + f"\n#print axioms {name}", timeout)
+            name = statement.name
+            reference = statement.reference
+        ok, message, goals = self.verify(source + f"\n#print axioms {reference}", timeout)
         if not ok or goals:
             return False, message
         report = self.output.axioms.strip()

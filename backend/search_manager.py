@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 import math
+import hashlib
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
@@ -25,6 +26,7 @@ from premise_index import PremiseIndex
 from generation_limits import NoSpareSlot, provider_slots, spare_proposal
 from search_queue import MAX_PROVIDER_CONCURRENCY, SearchQueue, SearchSettings
 from lean_server import LEAN_TIMEOUT, LeanServerProcess
+from lean_statement import StatementValidationError, looks_like_lean_statement, parse_lean_statement
 from lean_limits import lean_slots
 from llm_prompts import (
     formalize_llm,
@@ -41,7 +43,6 @@ from llm_prompts import (
 GRAPH_PAGE_SIZE = 8
 OVERVIEW_PAGE_SIZE = 128
 MAX_REPAIR_ATTEMPTS = 2
-LEAN_HEADER = re.compile(r"(?:import [\w.]+[ \t]*\n\s*)*(?:theorem|lemma|example)\s")
 DECLARATION_NAME = re.compile(r"^\s*(?:theorem|lemma)\s+([^\s(:{\[]+)", re.MULTILINE)
 ALTERNATIVE_TACTIC_PROMPTS = (
     "Explore a structural argument, introducing or splitting hypotheses when useful.",
@@ -295,6 +296,7 @@ class SearchManager:
             report=json.loads(row[7] or "{}"),
             created_at=row[6]
         )
+        self._recover_explanation(session.report)
         
         if session.status in {"running", "queued", "pausing", "paused"}:
             self._recover_inconclusive_checks(session)
@@ -462,6 +464,9 @@ class SearchManager:
         return initial_candidates[:top_k]
 
     def create_session(self, problem: str, beam_width: Optional[int] = None, budget=None, max_attempts=1) -> SearchSession:
+        # The API previews natural language first. Programmatic callers must also
+        # select one immutable declaration before any search or provider request.
+        problem = parse_lean_statement(problem).source
         session_id = uuid.uuid4().hex
         session = SearchSession(
             id=session_id,
@@ -577,6 +582,8 @@ class SearchManager:
         if not session:
             return False
         with session.control_lock:
+            if session.status == "completed":
+                return True
             if session.status not in {"queued", "running", "pausing", "paused"}:
                 return False
             self.queue.cancel(session.id)
@@ -683,9 +690,18 @@ class SearchManager:
                     break
                 
                 if node.status == "verified":
-                    session.status = "completed"
-                    session.final_answer = session.final_answer or node.lean_code
-                    break
+                    # Old checkpoints can contain a verified node produced by an
+                    # earlier auditor. Recheck it before creating a new artifact.
+                    ancestor = self._statement_node(session, node)
+                    audited, report = session.lean.audit(
+                        node.lean_code, ancestor.lean_code, min(90, session.budget.remaining()))
+                    if audited:
+                        self._publish_proof(session, node, ancestor.lean_code, report)
+                        break
+                    node.status = "rejected"
+                    node.details = report
+                    session.logs.append(_log_entry(f"Saved proof failed re-audit: {report}", "warning"))
+                    continue
 
                 if node.status == "pending":
                     handled, last_failure = self._expand_frontier(session, node, deferred, last_failure)
@@ -722,8 +738,14 @@ class SearchManager:
                 self.logger.exception("Fatal error in search loop")
         finally:
             with session.control_lock:
+                if self._proof_from_report(session.report) and not session.deleted:
+                    # A later explanation, provider or cleanup failure cannot
+                    # erase an independently checked, already saved proof.
+                    session.status = "completed"
+                    session.stop_event.set()
+                    session.pause_requested.clear()
                 if session.status == "running":
-                    session.status = "failed" if not session.final_answer else "completed"
+                    session.status = "failed"
                 if session.stop_event.is_set() and session.status != "completed":
                     session.status = "stopped"
                 if session.lean:
@@ -1105,7 +1127,11 @@ class SearchManager:
         limit = 90.0 if is_header else 60.0
         tactic = proposal["tactic"]
         if is_header:
-            source = tactic if tactic.startswith("import ") else f"import Mathlib\n\n{tactic}"
+            try:
+                statement = parse_lean_statement(tactic)
+            except StatementValidationError as exc:
+                return proposal, tactic, tactic, ((False, str(exc), ""), 0)
+            source = statement.source if statement.has_imports else f"import Mathlib\n\n{statement.source}"
             check_source = source + "\n  skip"
         else:
             indented = "\n".join("  " + line for line in tactic.splitlines())
@@ -1172,7 +1198,7 @@ class SearchManager:
             elif local_result:
                 batches = iter(([local_tactic],))
             elif is_root_formalization:
-                if LEAN_HEADER.match(node.details) and node.details.rstrip().endswith(":= by"):
+                if looks_like_lean_statement(node.details):
                     batches = iter(([node.details],))
                 else:
                     batches = iter((formalize_problem_statement(node.details),))
@@ -1252,6 +1278,116 @@ class SearchManager:
                 break
         return created_children
 
+    @staticmethod
+    def _statement_node(session, node):
+        while node.parent_id and node.parent_id != session.root_id:
+            node = session.nodes[node.parent_id]
+        return node
+
+    @staticmethod
+    def _proof_from_report(report):
+        """Legacy status labels alone are not evidence of the current audit."""
+        proof = report.get("proof")
+        if not isinstance(proof, dict) or proof.get("version") != 1:
+            return None
+        required = ("nodeId", "statement", "leanCode", "axioms", "sha256")
+        if not all(isinstance(proof.get(key), str) and proof[key] for key in required):
+            return None
+        try:
+            statement = parse_lean_statement(proof["statement"])
+        except StatementValidationError:
+            return None
+        if statement.source != proof["statement"] or not proof["leanCode"].startswith(statement.source + "\n"):
+            return None
+        if hashlib.sha256(proof["leanCode"].encode("utf-8")).hexdigest() != proof["sha256"]:
+            return None
+        return proof
+
+    @staticmethod
+    def _recover_explanation(report):
+        # Loading a checkpoint cannot restart an optional, in-flight model call.
+        if report.get("explanationStatus") == "pending":
+            report["explanationStatus"] = "unavailable"
+
+    def _proof_environment(self):
+        """Record the configured pins; these are not a runtime attestation."""
+        root = getattr(self, "lean_root", BASE_DIR / "Lean")
+        environment = {"leanToolchain": None, "mathlibRevision": None}
+        try:
+            environment["leanToolchain"] = (root / "lean-toolchain").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        try:
+            manifest = json.loads((root / "lake-manifest.json").read_text(encoding="utf-8"))
+            environment["mathlibRevision"] = next(
+                (package.get("rev") for package in manifest.get("packages", [])
+                 if package.get("name") == "mathlib"), None)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return environment
+
+    def _publish_proof(self, session, node, statement, axioms):
+        """Durably commit the checked artifact before optional explanation work."""
+        proof = dict(version=1, nodeId=node.id, statement=statement,
+                     leanCode=node.lean_code, axioms=axioms,
+                     sha256=hashlib.sha256(node.lean_code.encode("utf-8")).hexdigest(),
+                     environment=self._proof_environment())
+        with session.control_lock:
+            # An audit may finish after stop/delete killed its owning session.
+            if session.deleted or session.stop_event.is_set():
+                return False
+            session.nodes[node.id] = node
+            if node.parent_id:
+                parent = session.nodes[node.parent_id]
+                if node.id not in parent.children:
+                    parent.children.append(node.id)
+                parent.status = "expanded"
+            session.report.update(proof=proof, proofNode=node.id, statement=statement,
+                                  axioms=axioms, explanationStatus="pending",
+                                  usage=session.budget.snapshot(),
+                                  costReports=session.budget.cost_reports,
+                                  reportedCost=session.budget.cost_usd)
+            session.report.pop("reason", None)
+            session.final_answer = ""
+            session.status = "completed"
+            session.pause_requested.clear()
+            session.stop_event.set()
+            session.logs.append(_log_entry("Verified Lean proof saved. Generating an optional explanation.", "success"))
+            self._save_session_to_db(session)
+
+        try:
+            explanation = explain_proof_to_human(session.problem, node.lean_code)
+            if not isinstance(explanation, str) or not explanation.strip():
+                raise ValueError("The model returned an empty explanation")
+        except Exception as exc:
+            explanation = None
+            if self.logger:
+                self.logger.warning("Optional proof explanation failed: %s", exc)
+        with session.control_lock:
+            if session.deleted:
+                return False
+            session.final_answer = explanation.strip() if explanation else node.lean_code
+            session.report["explanationStatus"] = "ready" if explanation else "failed"
+            session.report.update(usage=session.budget.snapshot(),
+                                  costReports=session.budget.cost_reports,
+                                  reportedCost=session.budget.cost_usd)
+            if not explanation:
+                session.logs.append(_log_entry("Explanation unavailable; the verified Lean proof is saved.", "warning"))
+            self._save_session_to_db(session)
+        return True
+
+    def proof_artifact(self, session_id):
+        """Read just the artifact metadata without loading a historical tree."""
+        session = self.sessions.get(session_id)
+        if session is not None:
+            with session.control_lock:
+                return (not session.deleted), self._proof_from_report(session.report)
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            row = conn.execute("SELECT metadata FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if row is None:
+            return False, None
+        return True, self._proof_from_report(json.loads(row[0] or "{}"))
+
     def _commit_lean_check(self, session, node, proposal, storage_code, verification_code, initial,
                            is_root_formalization=False, local_result=None):
         verify_timeout = 90.0 if is_root_formalization else 60.0
@@ -1275,9 +1411,7 @@ class SearchManager:
 
             is_complete = not new_goal_state.strip()
             if is_complete:
-                ancestor = node
-                while ancestor.parent_id != session.root_id:
-                    ancestor = session.nodes[ancestor.parent_id]
+                ancestor = self._statement_node(session, node)
                 audited, report = self._check_with_retry(session, node, "audit", 90.0,
                         lambda timeout: session.lean.audit(storage_code, ancestor.lean_code, timeout))
                 if not audited:
@@ -1291,7 +1425,6 @@ class SearchManager:
                         node.children.append(leaf.id)
                     session.logs.append(_log_entry(f"Axiom audit: {report}", "warning"))
                     return False
-                session.report.update(statement=ancestor.lean_code, axioms=report)
             child_status = "verified" if is_complete else "pending"
 
             score = _goal_progress(node.goal_state, new_goal_state)
@@ -1311,35 +1444,15 @@ class SearchManager:
                 value=score,
                 sketch=node.sketch
             )
+            if is_complete:
+                return self._publish_proof(session, child, ancestor.lean_code, report)
+
             session.nodes[child.id] = child
             node.children.append(child.id)
 
             step_type = "Formalization" if is_root_formalization else "Tactic"
             session.logs.append(_log_entry(f"   -> {step_type} OK: {display_name[:180]}", "info"))
 
-            if is_complete:
-                session.report["proofNode"] = child.id
-                node.status = "expanded"
-                session.logs.append(_log_entry(f"Verified proof path found!", "success"))
-                session.logs.append(_log_entry(f"Generating human-readable explanation...", "system"))
-
-                # [NEW] Генерируем красивый ответ с объяснением
-                try:
-                    # Передаем исходную задачу (session.problem) и код (child.lean_code)
-                    final_text = explain_proof_to_human(session.problem, child.lean_code)
-                    session.final_answer = final_text
-                except Exception as e:
-                    # Если вдруг сломалось, отдаем хотя бы код
-                    if self.logger:
-                        self.logger.error(f"Explanation failed: {e}")
-                    session.final_answer = child.lean_code
-
-                if session.status == "stopped":
-                    return False
-                # Мгновенная остановка
-                session.status = "completed"
-                session.stop_event.set()
-                return True
         else:
             # [FIX] Логируем конкретную ошибку от Lean, чтобы видеть причину в UI
             if not is_root_formalization:
@@ -1447,7 +1560,8 @@ class SearchManager:
             page["node"].update(details=node.details, leanCode=node.lean_code,
                                 **_inspector_step(node.name, node.lean_code, parent_code))
             page.update(sessionId=session.id, status=session.status, logs=session.logs[-40:],
-                        finalAnswer=session.final_answer, report={**session.report, "totalNodes": len(session.nodes)})
+                        finalAnswer=session.final_answer, proof=self._proof_from_report(session.report),
+                        report={**session.report, "totalNodes": len(session.nodes)})
         return page
 
     def saved_graph_page(self, session_id, node_id=None, offset=0, compact=False):
@@ -1548,6 +1662,9 @@ class SearchManager:
                     root=root, parent=node.pop("parent"), offset=offset, pageSize=GRAPH_PAGE_SIZE,
                     node=node, children=children, logs=logs,
                     finalAnswer=row["final_answer"], report=json.loads(row["metadata"] or "{}"))
+        if session_id not in self.sessions:
+            self._recover_explanation(page["report"])
+        page["proof"] = self._proof_from_report(page["report"])
         if node["id"] == root:
             page["problem"] = conn.execute("SELECT problem FROM sessions WHERE id=?", (session_id,)).fetchone()[0]
         return page
@@ -1559,6 +1676,7 @@ class SearchManager:
             "problem": session.problem,
             "status": session.status,
             "finalAnswer": session.final_answer,
+            "proof": self._proof_from_report(session.report),
             "tree": tree,
             "report": session.report,
             "logs": session.logs,

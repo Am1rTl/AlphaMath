@@ -38,13 +38,16 @@ class TestSearchLogic(unittest.TestCase):
         self.assertTrue(code.startswith("import Mathlib\n\n" + self.header + "\n  solve"))
         self.assertEqual(code, self.session.lean.verify.call_args.args[0])
 
-    @patch("search_manager.formalize_problem_statement", return_value=[" A ", "A", "B", "C"])
-    def test_duplicate_and_width_limit(self, _):
+    @patch("search_manager.formalize_problem_statement")
+    def test_duplicate_and_width_limit(self, formalize):
+        first = "theorem a : True := by"
+        second = "theorem b : True := by"
+        formalize.return_value = [f" {first} ", first, second, "theorem c : True := by"]
         self.root.details = "A natural language problem"
         self.session.lean.verify.return_value = (False, "error", "")
         self.manager._expand_node(self.session, self.root)
         checks = [call.args[0] for call in self.session.lean.verify.call_args_list]
-        self.assertCountEqual(checks, ["import Mathlib\n\nA\n  skip", "import Mathlib\n\nB\n  skip"])
+        self.assertCountEqual(checks, [f"import Mathlib\n\n{first}\n  skip", f"import Mathlib\n\n{second}\n  skip"])
         self.assertIsNone(self.manager._select_node(self.session))
 
     def test_model_and_time_limits(self):
