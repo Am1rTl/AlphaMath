@@ -25,7 +25,10 @@ jobs:
       - name: Install test runtime and Linux sandbox
         run: |
           sudo apt-get update
-          sudo apt-get install --yes bubblewrap zstd
+          sudo apt-get install --yes bubblewrap zstd apparmor-profiles
+          # Use Ubuntu's per-binary policy for Bubblewrap setup. Its child
+          # profile drops capabilities; the host's namespace restrictions stay enabled.
+          sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           bwrap --version
           python -m pip install Flask==3.1.0 Flask-Cors==5.0.0 python-dotenv==1.0.1 httpx==0.28.1 openai==1.59.6 numpy==1.26.4
       - name: Install the repository's pinned Lean toolchain
