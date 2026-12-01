@@ -208,10 +208,11 @@ class OpenRouterClient:
         if limit < 1:
             raise PermanentProviderError("LLM_MAX_OUTPUT_TOKENS must be positive")
         explicit_limit = kwargs.pop("max_tokens", None)
-        # Responses counts reasoning against max_output_tokens. On the highest
-        # efforts, start at the configured ceiling to avoid repeating that work.
+        # Responses counts reasoning against max_output_tokens. High-effort
+        # tactics can exhaust 2048 tokens before returning any usable Lean.
         use_ceiling = (self.wire_api == "responses" and budget
-                       and budget.reasoning_effort in {"xhigh", "max", "ultra"})
+                       and (budget.reasoning_effort in {"xhigh", "max", "ultra"}
+                            or (not retry_read_timeout and budget.reasoning_effort == "high")))
         default_output = limit if use_ceiling else 2048
         output_tokens = min(limit, explicit_limit if explicit_limit is not None else default_output)
         retries = 0

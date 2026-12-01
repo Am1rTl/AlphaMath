@@ -162,12 +162,12 @@ class TestResponsesClient(unittest.TestCase):
     def test_long_reasoning_sends_full_token_budget_unless_explicitly_capped(self, post):
         post.return_value = httpx.Response(200, json={"status": "completed", "output": [
             {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]})
-        for effort in ("xhigh", "max", "ultra"):
+        for effort, retry_timeout in (("xhigh", True), ("max", True), ("ultra", True), ("high", False)):
             with self.subTest(effort=effort):
                 token = active_budget.set(SearchBudget(max_output_tokens=8192, reasoning_effort=effort))
                 try:
                     client = OpenRouterClient(api_key="test")
-                    self.assertEqual(client.chat([]), "ok")
+                    self.assertEqual(client.chat([], retry_read_timeout=retry_timeout), "ok")
                     self.assertEqual(post.call_args.kwargs["json"]["max_output_tokens"], 8192)
                     self.assertEqual(client.chat([], max_tokens=1024), "ok")
                     self.assertEqual(post.call_args.kwargs["json"]["max_output_tokens"], 1024)
