@@ -92,6 +92,9 @@ def run_scenario(project, name, cases):
                 check_started = time.perf_counter()
                 result = handle.verify(case["source"], timeout=30)
                 elapsed = time.perf_counter() - check_started
+                stats = service.snapshot()
+                _require(not stats["fallbacks"],
+                         f"{name}: incremental worker fell back: {stats['lastFallbackError']}")
                 status = _status(result)
                 round_report["checks"].append(dict(
                     name=case["name"], expected=case["expected"], status=status,

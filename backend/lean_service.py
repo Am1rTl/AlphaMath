@@ -95,6 +95,7 @@ class LeanCheckService:
         self._toolchain = None
         self._closed = threading.Event()
         self._reaper = None
+        self._last_fallback_error = ""
         self._stats = dict(incrementalChecks=0, coldChecks=0, workerStarts=0,
                            workerReuses=0, workerRestarts=0, fallbacks=0,
                            environmentChanges=0)
@@ -111,6 +112,8 @@ class LeanCheckService:
                 "--new-session", "--cap-drop", "ALL", "--clearenv", "--dev", "/dev",
                 "--proc", "/proc", "--size", "67108864", "--tmpfs", "/tmp",
                 "--chdir", "/tmp", "--setenv", "HOME", "/tmp",
+                "--setenv", "LEAN_SYSROOT", "/lean",
+                "--setenv", "LEAN_WORKER_PATH", "/lean/bin/lean",
                 "--ro-bind", str(toolchain), "/lean"]
         for directory in ("/usr/lib", "/usr/lib64", "/lib", "/lib64"):
             if Path(directory).exists():
@@ -301,10 +304,11 @@ class LeanCheckService:
                     except LeanLspTimeout:
                         self._release(worker, broken=True)
                         outcome = CheckOutcome((False, LEAN_TIMEOUT, ""))
-                    except (LeanLspError, OSError):
+                    except (LeanLspError, OSError) as exc:
                         self._release(worker, broken=True)
                         with self._lock:
                             self._stats["fallbacks"] += 1
+                            self._last_fallback_error = str(exc)[:500]
                         outcome = self._run_cold(owner, source, deadline)
                     finally:
                         self._release(worker)
@@ -331,6 +335,7 @@ class LeanCheckService:
         with self._lock:
             return dict(self._stats, mode=self.mode, workers=len(self._workers),
                         reuseAvailable=self.reuse_enabled,
+                        lastFallbackError=self._last_fallback_error,
                         busyWorkers=sum(worker.owner is not None for worker in self._workers),
                         activeCold=self._cold_reservations, cache=self.cache.snapshot())
 

@@ -142,6 +142,43 @@ theorem target : False := by"""
 
 @unittest.skipUnless(shutil.which("lake"), "Lean toolchain required")
 class TestLeanServer(unittest.TestCase):
+    def test_mounted_compiled_module_is_reused_and_invalidated_after_rebuild(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            shutil.copy(ROOT / "Lean/lean-toolchain", project)
+            (project / "lakefile.toml").write_text('name = "test"\n')
+            build = project / ".lake/build/lib/lean"
+            build.mkdir(parents=True)
+            fixture = project / "ReusableFixture.lean"
+
+            def compile_fixture(value):
+                # Only this fixed, trusted data definition is compiled outside
+                # the runtime sandbox. Candidate checks below use production.
+                fixture.write_text(f"def fixtureValue : Nat := {value}\n")
+                result = subprocess.run(
+                    ["lean", "-o", str(build / "ReusableFixture.olean"), str(fixture)],
+                    cwd=project, text=True, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            compile_fixture(3)
+            lean = LeanServerProcess(project)
+            try:
+                header = "import ReusableFixture\nexample : fixtureValue = 3 := by"
+                source = header + "\n  rfl"
+                self.assertTrue(lean.verify(source)[0])
+                self.assertTrue(lean.verify(source)[0])
+                self.assertEqual(lean.service.snapshot()["cache"]["hits"], 1)
+                compile_fixture(4)
+                self.assertFalse(lean.verify(source)[0])
+                updated = header.replace("= 3", "= 4")
+                self.assertTrue(lean.verify(updated + "\n  rfl")[0])
+                snapshot = lean.service.snapshot()
+                self.assertEqual(snapshot["fallbacks"], 0, snapshot)
+                self.assertGreaterEqual(snapshot["environmentChanges"], 1)
+                self.assertTrue(lean.audit(updated + "\n  rfl", updated, 20)[0])
+            finally:
+                lean.shutdown()
+
     def test_consecutive_versions(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
@@ -161,6 +198,10 @@ class TestLeanServer(unittest.TestCase):
                         self.assertEqual(ok and not goal, complete, message)
                         if valid and not complete:
                             self.assertIn("⊢", goal)
+                snapshot = lean.service.snapshot()
+                self.assertEqual(snapshot["fallbacks"], 0, snapshot)
+                self.assertEqual(snapshot["workerStarts"], 1, snapshot)
+                self.assertGreater(snapshot["workerReuses"], 0, snapshot)
                 ok, message, _ = lean.verify(header + "have hav\u200b\u200boid := n")
                 self.assertFalse(ok)
                 self.assertIn("line 2, column", message)
