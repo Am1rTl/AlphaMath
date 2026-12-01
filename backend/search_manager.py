@@ -1,3 +1,5 @@
+import os
+from contextlib import closing
 import threading
 import time
 import uuid
@@ -10,14 +12,17 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
-try:
-    from sentence_transformers import SentenceTransformer
-except ImportError:
-    SentenceTransformer = None
-
 BASE_DIR = Path(__file__).resolve().parents[1]
-DB_PATH = BASE_DIR / "mathag.db"
+DB_PATH = Path(os.getenv("ALPHAMATH_DB", BASE_DIR / "mathag.db"))
 
+from openrouter_client import OpenRouterError, PermanentProviderError, TransientProviderError, default_model
+from research import BudgetExceeded, SearchBudget, active_budget
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from itertools import zip_longest
+
+from generation_limits import NoSpareSlot, provider_slots, spare_proposal
+from search_queue import SearchQueue, SearchSettings
 from lean_server import LeanServerProcess
 from llm_prompts import (
     formalize_llm,
@@ -34,6 +39,7 @@ from llm_prompts import (
     select_premises_llm,
 )
 
+GRAPH_PAGE_SIZE = 8
 MAX_REPAIR_ATTEMPTS = 2
 LEAN_HEADER = re.compile(r"(?:import [\w.]+[ \t]*\n\s*)*(?:theorem|lemma|example)\s")
 
@@ -68,6 +74,7 @@ class SearchNode:
     value: float = 0.0
     state_value: float = 0.0
     sketch: str = ""
+    tried: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -81,8 +88,13 @@ class SearchSession:
     final_answer: str = ""
     lean: Optional[LeanServerProcess] = None
     beam_width: int = 3
+    control_lock: threading.RLock = field(default_factory=threading.RLock)
+    budget: SearchBudget = field(default_factory=SearchBudget)
+    report: dict = field(default_factory=dict)
+    pause_requested: threading.Event = field(default_factory=threading.Event)
     stop_event: threading.Event = field(default_factory=threading.Event)
     thread: Optional[threading.Thread] = None
+    deleted: bool = False
     created_at: float = field(default_factory=time.time)
 
 
@@ -93,15 +105,20 @@ class SearchManager:
         self.logger = logger
         self.index_path = BASE_DIR / "backend" / "mathlib_index.json"
         self.mathlib_docs: List[Dict[str, str]] = []
-        self.embedding_model: Optional[SentenceTransformer] = None
+        self.embedding_model = None
         self.embedding_matrix: Optional[np.ndarray] = None
         
+        self._sessions_lock = threading.RLock()
         self._init_db()
-        self._load_search_index()
+        self.settings = self._read_settings()
+        self.queue = SearchQueue(self.settings.maxConcurrent, self._run_queued)
+        provider_slots.resize(self.settings.maxConcurrent)
+        self._index_lock = threading.Lock()
+        self._index_ready = False
 
     def _init_db(self):
         """Initialize SQLite database for session persistence"""
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY,
@@ -113,17 +130,71 @@ class SearchManager:
                     created_at REAL
                 )
             """)
+            if "metadata" not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}:
+                conn.execute("ALTER TABLE sessions ADD COLUMN metadata TEXT")
+            if "graph_logs" not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}:
+                conn.execute("ALTER TABLE sessions ADD COLUMN graph_logs TEXT")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS graph_nodes (
+                    session_id TEXT, id TEXT, parent TEXT, position INTEGER,
+                    name TEXT, status TEXT, probability REAL, childCount INTEGER,
+                    details TEXT, leanCode TEXT, PRIMARY KEY(session_id, id)
+                )
+            """)
+            conn.execute("""CREATE INDEX IF NOT EXISTS graph_children
+                            ON graph_nodes(session_id, parent, position)""")
+            conn.execute("CREATE TABLE IF NOT EXISTS search_settings (id INTEGER PRIMARY KEY, config TEXT NOT NULL)")
             conn.commit()
 
+    def _read_settings(self):
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            row = conn.execute("SELECT config FROM search_settings WHERE id=1").fetchone()
+        defaults = SearchSettings(maxOutputTokens=int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "8192")))
+        return SearchSettings.updated(defaults, json.loads(row[0]) if row else {})
+
+    def update_settings(self, changes):
+        with self._sessions_lock:
+            updated = SearchSettings.updated(self.settings, changes)
+            with closing(sqlite3.connect(DB_PATH)) as conn:
+                conn.execute("INSERT OR REPLACE INTO search_settings VALUES(1,?)", (json.dumps(asdict(updated)),))
+                conn.commit()
+            self.settings = updated
+            provider_slots.resize(updated.maxConcurrent)
+            self.queue.resize(updated.maxConcurrent)
+        return asdict(updated)
+
+    def recover(self):
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            rows = conn.execute("""SELECT id,status FROM sessions
+                WHERE status IN ('queued','running','pausing') AND json_extract(metadata,'$.scheduled')=1
+                ORDER BY created_at,id""").fetchall()
+        for key, old_status in rows:
+            session = self.get_session(key)
+            with session.control_lock:
+                session.status = "paused" if old_status == "pausing" else "queued"
+                session.logs.append(_log_entry("Recovered saved search checkpoint.", "system"))
+                self._save_session_to_db(session)
+                if session.status == "queued":
+                    self._start_worker(session)
+
     def _save_session_to_db(self, session: SearchSession):
-        """Save session state to database"""
+        with session.control_lock:
+            if session.deleted:
+                return
+            self._write_session(session)
+
+    def _write_session(self, session):
+        """Write a checkpoint and its accounting in the same SQLite transaction."""
+        if session.status in {"running", "pausing"}:
+            session.report["usage"] = session.budget.snapshot()
+            session.report.update(costReports=session.budget.cost_reports, reportedCost=session.budget.cost_usd)
         # Serialize nodes as flat dictionary for reliable restoration
         nodes_dump = {nid: asdict(n) for nid, n in session.nodes.items()}
         
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
             conn.execute("""
-                INSERT OR REPLACE INTO sessions (id, problem, status, final_answer, tree_data, logs, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO sessions (id, problem, status, final_answer, tree_data, logs, created_at, metadata, graph_logs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 session.id, 
                 session.problem, 
@@ -131,15 +202,24 @@ class SearchManager:
                 session.final_answer,
                 json.dumps(nodes_dump),
                 json.dumps(session.logs),
-                session.created_at
+                session.created_at, json.dumps(session.report), json.dumps(session.logs[-40:])
             ))
+            if session.status != "running":
+                positions = {child: i for n in nodes_dump.values()
+                             for i, child in enumerate(n["children"])}
+                conn.execute("DELETE FROM graph_nodes WHERE session_id=?", (session.id,))
+                conn.executemany("INSERT INTO graph_nodes VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                    (session.id, n["id"], n["parent_id"], positions.get(n["id"], 0),
+                     n["name"], n["status"], n["probability"], len(n["children"]),
+                     n["details"], n["lean_code"]) for n in nodes_dump.values()
+                ))
             conn.commit()
 
     def _load_session_from_db(self, session_id: str) -> Optional[SearchSession]:
         """Load session from database"""
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
             cursor = conn.execute(
-                "SELECT id, problem, status, final_answer, tree_data, logs, created_at FROM sessions WHERE id = ?",
+                "SELECT id, problem, status, final_answer, tree_data, logs, created_at, metadata FROM sessions WHERE id = ?",
                 (session_id,)
             )
             row = cursor.fetchone()
@@ -162,21 +242,29 @@ class SearchManager:
             logs=json.loads(row[5]),
             nodes=nodes,
             root_id=root_id,
+            report=json.loads(row[7] or "{}"),
             created_at=row[6]
         )
         
+        if session.status == "completed" and "proofNode" not in session.report:
+            for candidate in reversed(nodes.values()):
+                if candidate.status == "verified":
+                    session.report["proofNode"] = candidate.id
+                    break
+
         # If session was running when server restarted, mark as interrupted
-        if session.status == "running":
+        if session.status in {"running", "pausing"}:
             session.status = "interrupted"
              
         self.sessions[session.id] = session
         return session
 
-    def get_all_sessions_summary(self) -> List[Dict[str, Any]]:
+    def get_all_sessions_summary(self, offset=None) -> List[Dict[str, Any]]:
         """Get list of all sessions for sidebar history"""
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
             cursor = conn.execute(
-                "SELECT id, problem, status, created_at FROM sessions ORDER BY created_at DESC"
+                "SELECT id, substr(problem,1,51), status, created_at FROM sessions ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
+                (-1 if offset is None else 30, offset or 0)
             )
             return [
                 {
@@ -190,16 +278,21 @@ class SearchManager:
 
     def delete_session(self, session_id: str) -> bool:
         """Delete a session from DB and memory"""
-        # 1. Удаляем из памяти, если она активна
-        if session_id in self.sessions:
-            # Если поток еще бежит, можно попробовать остановить (опционально)
-            session = self.sessions[session_id]
-            session.stop_event.set()
-            del self.sessions[session_id]
+        with self._sessions_lock:
+            session = self.sessions.pop(session_id, None)
+            if session is not None:
+                with session.control_lock:
+                    session.deleted = True
+                    session.status = "stopped"
+                    session.stop_event.set()
+                    self.queue.cancel(session.id)
+                    if session.lean:
+                        session.lean.shutdown()
 
         # 2. Удаляем из базы данных
         try:
-            with sqlite3.connect(DB_PATH) as conn:
+            with closing(sqlite3.connect(DB_PATH)) as conn:
+                conn.execute("DELETE FROM graph_nodes WHERE session_id=?", (session_id,))
                 conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
                 conn.commit()
             return True
@@ -222,13 +315,17 @@ class SearchManager:
                 if not corpus:
                     return
 
+                try:
+                    from sentence_transformers import SentenceTransformer
+                except ImportError:
+                    SentenceTransformer = None
                 if SentenceTransformer:
                     # Путь к кэшу рядом с индексом
                     cache_file = self.index_path.with_suffix('.npy') 
                     
                     # Загружаем саму модель (это быстро, если она скачана)
                     self.embedding_model = SentenceTransformer(
-                        "sentence-transformers/all-mpnet-base-v2"
+                        "sentence-transformers/all-mpnet-base-v2", local_files_only=True
                     )
 
                     # ПРОВЕРКА КЭША
@@ -267,6 +364,10 @@ class SearchManager:
     def _retrieve_hints(self, query: str, goal_state: str = "", problem_context: str = "", top_k: int = 3) -> List[Dict[str, str]]:
         if not query:
             return []
+        with self._index_lock:
+            if not self._index_ready:
+                self._load_search_index()
+                self._index_ready = True
             
         # 1. ЭТАП RETRIEVAL (Векторный поиск)
         # Ищем с запасом (например, топ-20), чтобы захватить неочевидные связи
@@ -302,27 +403,36 @@ class SearchManager:
 
         # 2. ЭТАП PREMISE SELECTION (Умный отбор через LLM)
         # Если у нас есть кандидаты и контекст (цель), просим LLM выбрать лучших
-        if initial_candidates and goal_state:
+        budget = active_budget.get()
+        if initial_candidates and goal_state and (budget is None or budget.calls < budget.max_calls - 1):
             try:
                 # Передаем задачу и цель, чтобы модель поняла контекст
                 final_hints = select_premises_llm(problem_context, goal_state, initial_candidates)
                 # Если LLM ничего не выбрала (бывает), берем топ-3 по векторам
                 return final_hints[:top_k] if final_hints else initial_candidates[:top_k]
+            except (BudgetExceeded, PermanentProviderError, TransientProviderError):
+                raise
             except Exception as e:
                 print(f"[RAG] LLM Selection failed: {e}")
                 return initial_candidates[:top_k]
         
         return initial_candidates[:top_k]
 
-    def create_session(self, problem: str, beam_width: int = 3) -> SearchSession:
+    def create_session(self, problem: str, beam_width: int = 3, budget=None, max_attempts=1) -> SearchSession:
         session_id = uuid.uuid4().hex
         session = SearchSession(
             id=session_id,
             problem=problem,
-            status="running",
-            beam_width=beam_width,
+            status="queued",
+            beam_width=beam_width, budget=budget or SearchBudget(),
         )
-        session.lean = LeanServerProcess(self.lean_root)
+        session.budget.model = session.budget.model or default_model()
+        session.report.update(model=session.budget.model, beamWidth=beam_width,
+                              reasoningEffort=session.budget.reasoning_effort, serviceTier=session.budget.service_tier)
+        session.report.update(scheduled=True, attempt=1, maxAttempts=max_attempts,
+                              usage=session.budget.snapshot(), roundStartNodes=0,
+                              outputTokensLimit=session.budget.max_output_tokens)
+        session.report["usage"]["elapsedSeconds"] = 0
         root = SearchNode(
             id=_node_id(),
             parent_id=None,
@@ -342,34 +452,132 @@ class SearchManager:
         # Save initial state to database
         self._save_session_to_db(session)
 
-        worker = threading.Thread(target=self._search_loop, args=(session,), daemon=True)
-        session.thread = worker
-        worker.start()
+        self._start_worker(session)
         return session
 
+    def _start_worker(self, session):
+        delay = max(0, session.report.get("retryAt", 0) - time.time())
+        self.queue.submit(session, delay)
+
+    def _run_queued(self, session):
+        with session.control_lock:
+            if session.status != "queued" or session.deleted:
+                return
+            self._restore_budget(session)
+            session.lean = None
+            session.report.pop("retryAt", None)
+            session.status = "running"
+        self._search_loop(session)
+
+    def _restore_budget(self, session):
+        usage = session.report["usage"]
+        session.budget = SearchBudget(
+            max_nodes=usage["nodesLimit"], max_calls=usage["callsLimit"],
+            max_seconds=usage["secondsLimit"], calls=usage["calls"], tokens=usage["tokens"],
+            cost_usd=session.report.get("reportedCost", 0), cost_reports=session.report.get("costReports", 0),
+            max_output_tokens=session.report.get("outputTokensLimit"),
+            reasoning_effort=session.report.get("reasoningEffort", ""),
+            service_tier=session.report.get("serviceTier", ""),
+            model=session.report["model"], started=time.monotonic() - usage["elapsedSeconds"],
+        )
+        session.beam_width = session.report.get("beamWidth", 3)
+
     def get_session(self, session_id: str) -> Optional[SearchSession]:
-        # Check active sessions in memory first
-        if session_id in self.sessions:
-            return self.sessions[session_id]
-        
-        # If not in memory, try loading from database
-        return self._load_session_from_db(session_id)
+        with self._sessions_lock:
+            return self.sessions.get(session_id) or self._load_session_from_db(session_id)
+
+    def update_search(self, session, command, model=None, reasoning_effort=None, service_tier=None):
+        with session.control_lock:
+            if command == "model" and session.status in {"running", "pausing", "paused", "queued"}:
+                session.budget.model = model
+                session.report["model"] = model
+                if reasoning_effort is not None:
+                    session.budget.reasoning_effort = reasoning_effort
+                    session.report["reasoningEffort"] = reasoning_effort
+                if service_tier is not None:
+                    session.budget.service_tier = service_tier
+                    session.report["serviceTier"] = service_tier
+                if session.status in {"queued", "paused"}:
+                    self._save_session_to_db(session)
+            elif command == "pause" and session.status == "running":
+                session.pause_requested.set()
+                session.status = "pausing"
+                session.logs.append(_log_entry("Finishing the current node before pausing.", "system"))
+            elif command == "pause" and session.status == "queued":
+                self.queue.cancel(session.id)
+                session.status = "paused"
+                session.logs.append(_log_entry("Queued search paused.", "system"))
+                self._save_session_to_db(session)
+            elif command == "resume" and session.status == "paused":
+                session.pause_requested.clear()
+                session.report.pop("reason", None)
+                session.status = "queued"
+                session.report.pop("retryAt", None)
+                session.logs.append(_log_entry("Search resumed.", "system"))
+                self._save_session_to_db(session)
+                self._start_worker(session)
+            else:
+                raise ValueError(f"Cannot {command} a session with status {session.status}")
+            return session.status
 
     def stop_session(self, session_id: str) -> bool:
-        session = self.sessions.get(session_id)
+        session = self.get_session(session_id)
         if not session:
             return False
-        session.stop_event.set()
-        session.status = "stopped"
-        session.logs.append(_log_entry("Session stopped by user.", "system"))
-        if session.lean:
-            session.lean.shutdown()
-        
-        self._save_session_to_db(session)
+        with session.control_lock:
+            if session.status not in {"queued", "running", "pausing", "paused"}:
+                return False
+            self.queue.cancel(session.id)
+            session.stop_event.set()
+            session.status = "stopped"
+            session.logs.append(_log_entry("Session stopped by user.", "system"))
+            if session.lean:
+                session.lean.shutdown()
+            self._save_session_to_db(session)
+            return True
+
+    def _retry_attempt(self, session, minimum_delay=0):
+        report = session.report
+        attempt = report.get("attempt", 1)
+        limit = report.get("maxAttempts", 1)
+        if (limit and attempt >= limit) or not session.budget.max_calls:
+            return False
+        goals = [n for n in session.nodes.values() if n.goal_state and n.status != "verified"]
+        if not goals:
+            # A header rejected by Lean cannot be fixed by retrying proof tactics.
+            return False
+        pending = [n for n in goals if n.status == "pending"]
+        candidates = pending or goals
+        anchor = min(candidates, key=lambda n: (n.visits, -n.depth, n.id))
+        anchor.status = "pending"
+        parent_id = anchor.parent_id
+        while parent_id:
+            parent = session.nodes[parent_id]
+            parent.status = "expanded"
+            parent_id = parent.parent_id
+        previous = report["usage"]
+        totals = report.setdefault("previousAttempts", {"calls": 0, "tokens": 0, "elapsedSeconds": 0})
+        for key in totals:
+            totals[key] += previous[key]
+        made_progress = len(session.nodes) > max(2, report.get("roundStartNodes", 0))
+        delay = 0 if made_progress else min(60, 2 ** min(attempt, 6))
+        report.update(attempt=attempt + 1, roundStartNodes=len(session.nodes),
+                      reportedCost=0, costReports=0, retryAt=time.time() + max(delay, minimum_delay))
+        report["usage"] = dict(previous, elapsedSeconds=0, calls=0, tokens=0, costUSD=0)
+        report.pop("reason", None)
+        session.logs.append(_log_entry(f"Queued attempt {attempt + 1} with the saved proof frontier.", "system"))
+        # Keep UI/log checkpoint size bounded during unattended searches.
+        session.logs[:] = session.logs[-500:]
+        session.status = "queued"
         return True
 
     def _search_loop(self, session: SearchSession) -> None:
+        token = active_budget.set(session.budget)
+        retryable = False
+        minimum_delay = 0
         try:
+            if session.lean is None and not session.stop_event.is_set():
+                session.lean = LeanServerProcess(self.lean_root)
             last_save_time = time.time()
             
             while not session.stop_event.is_set() and session.status == "running":
@@ -378,8 +586,10 @@ class SearchManager:
                     self._save_session_to_db(session)
                     last_save_time = time.time()
 
+                session.budget.remaining()
                 node = self._select_node(session)
                 if not node:
+                    retryable = True
                     break
                 
                 if node.status == "verified":
@@ -397,19 +607,44 @@ class SearchManager:
                     else:
                         self._backpropagate(session, node.id, 0.0)
 
+        except BudgetExceeded as exc:
+            retryable = True
+            session.status = "stopped"
+            session.report["reason"] = str(exc)
+            session.logs.append(_log_entry(str(exc), "warning"))
+        except (PermanentProviderError, TransientProviderError) as exc:
+            retryable = isinstance(exc, TransientProviderError)
+            minimum_delay = getattr(exc, "retry_after", 0) or 0
+            session.report["reason"] = str(exc)
+            session.logs.append(_log_entry(str(exc), "error"))
+            session.status = "failed" if retryable else "paused"
         except Exception as exc:
             session.logs.append(_log_entry(f"Fatal error: {exc}", "error"))
             session.status = "failed"
             if self.logger:
                 self.logger.exception("Fatal error in search loop")
         finally:
-            if session.status == "running":
-                session.status = "failed" if not session.final_answer else "completed"
-            if session.lean:
-                session.lean.shutdown()
-            
-            # Final save on completion
-            self._save_session_to_db(session)
+            with session.control_lock:
+                if session.status == "running":
+                    session.status = "failed" if not session.final_answer else "completed"
+                if session.stop_event.is_set() and session.status != "completed":
+                    session.status = "stopped"
+                if session.lean:
+                    session.lean.shutdown()
+                active_budget.reset(token)
+                session.report["usage"] = session.budget.snapshot()
+                if session.pause_requested.is_set() and not session.stop_event.is_set():
+                    session.status = "pausing"
+                if session.status in {"pausing", "paused"}:
+                    session.report.update(costReports=session.budget.cost_reports,
+                                          reportedCost=session.budget.cost_usd)
+                    session.logs.append(_log_entry("Search paused and saved.", "system"))
+                    session.status = "paused"
+                requeue = (retryable and not session.stop_event.is_set()
+                           and session.status in {"stopped", "failed"} and self._retry_attempt(session, minimum_delay))
+                self._save_session_to_db(session)
+                if requeue:
+                    self._start_worker(session)
 
     def _generate_tactics(self, session: SearchSession, node: SearchNode) -> List[str]:
         # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
@@ -435,27 +670,71 @@ class SearchManager:
 
         # Если плана всё еще нет (это значит, мы только что формализовали теорему и это первый шаг доказательства),
         # давайте сгенерируем его сейчас!
-        if not current_plan:
+        if not current_plan and session.budget.calls < session.budget.max_calls - 1:
             session.logs.append(_log_entry("Generating high-level proof sketch...", "system"))
             try:
                 current_plan = generate_proof_plan(session.problem, node.lean_code)
                 node.sketch = current_plan # Сохраняем в текущий узел
                 session.logs.append(_log_entry(f"Proof Sketch: {current_plan[:100]}...", "info"))
+            except (BudgetExceeded, PermanentProviderError, TransientProviderError):
+                raise
             except Exception as e:
                 session.logs.append(_log_entry(f"Sketch generation failed: {e}", "warning"))
 
-        # Передаем найденные подсказки в LLM
-        return generate_next_tactic(
-            node.goal_state or node.details,
-            node.lean_code,
-            hints=retrieved_hints,
-            plan=current_plan
-        )
+        if node.tried:
+            current_plan = (current_plan or "") + "\nEarlier approaches already tried here: " + "; ".join(node.tried[-12:]) + ". Suggest different tactics."
+        def propose(index):
+            plan = current_plan or ""
+            if index:
+                alternatives = (
+                    "Explore a structural argument, introducing or splitting hypotheses when useful.",
+                    "Explore rewriting or applying a relevant library lemma.",
+                    "Look for a short tactic using automation, simplification or a witness.",
+                )
+                plan += f"\nIndependent proposal {index}: " + alternatives[(index - 1) % len(alternatives)]
+            token = spare_proposal.set(bool(index))
+            try:
+                return generate_next_tactic(node.goal_state or node.details, node.lean_code,
+                                            hints=retrieved_hints, plan=plan)
+            finally:
+                spare_proposal.reset(token)
+
+        extra = min(provider_slots.extra_capacity(), session.beam_width - 1, session.budget.calls_left() - 1)
+        if extra <= 0 or self.queue.has_ready_waiter():
+            return propose(0)
+
+        # Only the search worker consumes proposals and mutates the tree. Each
+        # producer gets its own context pointing to the same synchronized budget.
+        batches = []
+        errors = []
+        with ThreadPoolExecutor(max_workers=extra, thread_name_prefix="tactic") as pool:
+            futures = [pool.submit(copy_context().run, propose, i + 1) for i in range(extra)]
+            try:
+                batches.append(propose(0))
+            except (OpenRouterError, BudgetExceeded) as exc:
+                errors.append(exc)
+            for future in futures:
+                try:
+                    batches.append(future.result())
+                except NoSpareSlot:
+                    continue
+                except (OpenRouterError, BudgetExceeded) as exc:
+                    errors.append(exc)
+        merged = dict.fromkeys(t.strip() for row in zip_longest(*batches) for t in row
+                               if isinstance(t, str) and t.strip())
+        if not merged and errors:
+            raise errors[0]
+        if errors:
+            session.logs.append(_log_entry(f"{len(errors)} proposal request(s) failed; using available tactics.", "warning"))
+        return list(merged)
 
     def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))
         
         context_code = node.lean_code
+
+        if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
+            raise BudgetExceeded("Node limit reached")
 
         # 1. Генерация: Если кода нет, создаем заголовок теоремы. Иначе - тактики.
         is_root_formalization = not context_code.strip()
@@ -463,7 +742,7 @@ class SearchManager:
         local_code = f"{context_code}\n  {local_tactic}"
         local_result = None
         if not is_root_formalization and node.depth == 1:
-            result = session.lean.verify(local_code, timeout=60)
+            result = session.lean.verify(local_code, timeout=min(60, session.budget.remaining()))
             if result[0] and not result[2].strip():
                 local_result = result
 
@@ -475,8 +754,12 @@ class SearchManager:
                     candidates = [node.details]
                 else:
                     candidates = formalize_problem_statement(node.details)
+            elif session.budget.max_calls == 0:
+                raise BudgetExceeded("Model call limit reached")
             else:
                 candidates = self._generate_tactics(session, node)
+        except (BudgetExceeded, PermanentProviderError, TransientProviderError):
+            raise
         except Exception as exc:
             session.logs.append(_log_entry(f"Candidate generation failed: {exc}", "error"))
             node.status = "failed"
@@ -485,9 +768,16 @@ class SearchManager:
         # 2. Проверка кандидатов
         created_children = False
         unique_candidates = dict.fromkeys(c.strip() for c in candidates if isinstance(c, str) and c.strip())
+        if not is_root_formalization and not local_result:
+            unique_candidates = [c for c in unique_candidates if c not in node.tried]
         for candidate in list(unique_candidates)[:session.beam_width]:
             if session.stop_event.is_set():
                 return
+            if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
+                raise BudgetExceeded("Node limit reached")
+            if not is_root_formalization and not local_result:
+                node.tried.append(candidate)
+                node.tried[:] = node.tried[-12:]
             if re.search(r"\b(sorry|admit)\b", candidate):
                 session.logs.append(_log_entry("Skipped candidate containing a proof placeholder.", "warning"))
                 continue
@@ -507,19 +797,30 @@ class SearchManager:
             verify_timeout = 90.0 if is_root_formalization else 60.0
             
             # Проверяем verification_code, но сохраняем storage_code
-            success, msg, new_goal_state = local_result or session.lean.verify(verification_code, timeout=verify_timeout)
+            success, msg, new_goal_state = local_result or session.lean.verify(verification_code, timeout=min(verify_timeout, session.budget.remaining()))
             
             if success and is_root_formalization and not new_goal_state.strip():
                 session.logs.append(_log_entry("Header produced no open proof goal.", "warning"))
                 continue
 
             if success:
-                created_children = True
                 
                 is_complete = not new_goal_state.strip()
+                if is_complete:
+                    ancestor = node
+                    while ancestor.parent_id != session.root_id:
+                        ancestor = session.nodes[ancestor.parent_id]
+                    audited, report = session.lean.audit(storage_code, ancestor.lean_code,
+                                                        session.budget.remaining())
+                    if not audited:
+                        session.logs.append(_log_entry(f"Axiom audit failed: {report}", "warning"))
+                        continue
+                    session.report.update(statement=ancestor.lean_code, axioms=report)
                 child_status = "verified" if is_complete else "pending"
                 
-                score = 1.0 if is_root_formalization or is_complete else evaluate_goal_llm(session.problem, new_goal_state)
+                score = 1.0
+                if not is_root_formalization and not is_complete and session.budget.calls < session.budget.max_calls - 1:
+                    score = evaluate_goal_llm(session.problem, new_goal_state)
 
                 # Обрезаем длинные названия для UI
                 display_name = candidate[:40] + "..." if len(candidate) > 40 else candidate
@@ -537,6 +838,7 @@ class SearchManager:
                     value=score,
                     sketch=node.sketch
                 )
+                created_children = True
                 session.nodes[child.id] = child
                 node.children.append(child.id)
                 
@@ -544,6 +846,7 @@ class SearchManager:
                 session.logs.append(_log_entry(f"   -> {step_type} OK: {display_name}", "info"))
                 
                 if is_complete:
+                    session.report["proofNode"] = child.id
                     node.status = "expanded"
                     session.logs.append(_log_entry(f"Verified proof path found!", "success"))
                     session.logs.append(_log_entry(f"Generating human-readable explanation...", "system"))
@@ -559,6 +862,8 @@ class SearchManager:
                             self.logger.error(f"Explanation failed: {e}")
                         session.final_answer = child.lean_code
                     
+                    if session.status == "stopped":
+                        return
                     # Мгновенная остановка
                     session.status = "completed"
                     session.stop_event.set()
@@ -609,6 +914,101 @@ class SearchManager:
             current.value += (value - current.value) / current.visits
             current = session.nodes.get(current.parent_id) if current.parent_id else None
 
+    def graph_page(self, session, node_id=None, offset=0):
+        node = session.nodes[node_id or session.root_id]
+        size = GRAPH_PAGE_SIZE
+        offset = self._graph_offset(offset, len(node.children))
+        def summary(item):
+            return {"id": item.id, "name": item.name, "status": item.status,
+                    "childCount": len(item.children), "probability": item.probability}
+        return {
+            "sessionId": session.id, "status": session.status, "root": session.root_id,
+            "parent": node.parent_id, "offset": offset, "pageSize": size,
+            "node": {**summary(node), "details": node.details, "leanCode": node.lean_code},
+            "children": [summary(session.nodes[key]) for key in node.children[offset:offset + size]],
+            "logs": session.logs[-40:], "finalAnswer": session.final_answer, "report": session.report,
+        }
+
+    def saved_graph_page(self, session_id, node_id=None, offset=0):
+        """Read a branch without hydrating a historical SearchSession in Python."""
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            row = conn.execute("""SELECT status, final_answer, metadata, graph_logs FROM sessions
+                                  WHERE id=?""", (session_id,)).fetchone()
+            if row is None:
+                return None
+            root = conn.execute("""SELECT id FROM graph_nodes
+                                   WHERE session_id=? AND parent IS NULL""", (session_id,)).fetchone()
+            if root is None:
+                # Legacy snapshots have one JSON column. Project just the requested
+                # records inside SQLite; browsing them never fills the session cache.
+                return self._legacy_graph_page(conn, session_id, node_id, offset, row)
+            fields = "id, name, status, probability, childCount"
+            node = conn.execute(f"""SELECT {fields}, details, leanCode, parent FROM graph_nodes
+                                    WHERE session_id=? AND id=?""",
+                                (session_id, node_id or root[0])).fetchone()
+            if node is None:
+                raise KeyError(node_id)
+            offset = self._graph_offset(offset, node["childCount"])
+            children = conn.execute(f"""SELECT {fields} FROM graph_nodes
+                WHERE session_id=? AND parent=? AND position>=? ORDER BY position LIMIT ?""",
+                (session_id, node["id"], offset, GRAPH_PAGE_SIZE))
+            return self._saved_page(conn, session_id, row, root[0], dict(node),
+                                    [dict(child) for child in children], offset)
+
+    @staticmethod
+    def _graph_offset(offset, count):
+        return min(max(0, offset), max(0, (count - 1) // GRAPH_PAGE_SIZE * GRAPH_PAGE_SIZE))
+
+    def _legacy_graph_page(self, conn, session_id, node_id, offset, row):
+        root = conn.execute("""SELECT j.key FROM sessions s, json_each(s.tree_data) j
+            WHERE s.id=? AND json_extract(j.value,'$.parent_id') IS NULL LIMIT 1""",
+            (session_id,)).fetchone()
+        if root is None:
+            raise KeyError(node_id)
+        def record(key, details=False):
+            fields = """json_extract(n,'$.id') AS id, json_extract(n,'$.name') AS name,
+                json_extract(n,'$.status') AS status, json_extract(n,'$.probability') AS probability,
+                json_array_length(n,'$.children') AS childCount"""
+            if details:
+                fields += """, json_extract(n,'$.details') AS details,
+                    json_extract(n,'$.lean_code') AS leanCode, json_extract(n,'$.parent_id') AS parent"""
+            result = conn.execute(f"""WITH selected(n) AS MATERIALIZED
+                (SELECT json_extract(tree_data, ?) FROM sessions WHERE id=?)
+                SELECT {fields} FROM selected WHERE n IS NOT NULL""",
+                ('$.' + json.dumps(key), session_id)).fetchone()
+            if result is None:
+                raise KeyError(key)
+            return dict(result)
+        key = node_id or root[0]
+        node = record(key, details=True)
+        offset = self._graph_offset(offset, node["childCount"])
+        keys = conn.execute("""SELECT j.value FROM sessions s, json_each(s.tree_data, ?) j
+            WHERE s.id=? LIMIT ? OFFSET ?""",
+            ('$.' + json.dumps(key) + '.children', session_id, GRAPH_PAGE_SIZE, offset))
+        children = [record(child[0]) for child in keys]
+        page = self._saved_page(conn, session_id, row, root[0], node, children, offset)
+        if row["status"] == "completed" and not page["report"].get("proofNode"):
+            proof = conn.execute("""SELECT j.key FROM sessions s, json_each(s.tree_data) j
+                WHERE s.id=? AND json_extract(j.value,'$.status')='verified' LIMIT 1""",
+                (session_id,)).fetchone()
+            if proof:
+                page["report"]["proofNode"] = proof[0]
+        return page
+
+    def _saved_page(self, conn, session_id, row, root, node, children, offset):
+        if row["graph_logs"] is not None:
+            logs = json.loads(row["graph_logs"])
+        else:
+            tail = conn.execute("""SELECT j.value FROM sessions s, json_each(s.logs) j
+                WHERE s.id=? ORDER BY j.key DESC LIMIT 40""", (session_id,))
+            logs = [json.loads(entry[0]) for entry in tail][::-1]
+        return dict(sessionId=session_id, status="interrupted" if row["status"] in {"running", "pausing"} else row["status"],
+                    root=root, parent=node.pop("parent"), offset=offset, pageSize=GRAPH_PAGE_SIZE,
+                    node=node, children=children, logs=logs,
+                    finalAnswer=row["final_answer"], report=json.loads(row["metadata"] or "{}"))
+
     def serialize_session(self, session: SearchSession) -> Dict[str, Any]:
         tree = self._build_tree(session, session.root_id)
         return {
@@ -617,6 +1017,7 @@ class SearchManager:
             "status": session.status,
             "finalAnswer": session.final_answer,
             "tree": tree,
+            "report": session.report,
             "logs": session.logs,
         }
 

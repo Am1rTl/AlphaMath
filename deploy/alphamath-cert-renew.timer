@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the short-lived AlphaMath IP certificate four times daily
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

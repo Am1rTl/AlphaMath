@@ -1,0 +1,62 @@
+"""Per-search accounting, shared by the search loop and its model client."""
+import threading
+import time
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Optional
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+@dataclass
+class SearchBudget:
+    max_nodes: int = 128
+    max_seconds: int = 300
+    max_calls: int = 24
+    calls: int = 0
+    tokens: int = 0
+    cost_usd: float = 0
+    cost_reports: int = 0
+    max_output_tokens: Optional[int] = None
+    model: str = ""
+    reasoning_effort: str = ""
+    service_tier: str = ""
+    started: float = field(default_factory=time.monotonic)
+    _counter_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def remaining(self):
+        seconds = self.max_seconds - (time.monotonic() - self.started)
+        if seconds <= 0:
+            raise BudgetExceeded("Session time limit reached")
+        return seconds
+
+    def before_model(self):
+        timeout = min(45, self.remaining())
+        with self._counter_lock:
+            if self.calls >= self.max_calls:
+                raise BudgetExceeded("Model call limit reached")
+            self.calls += 1
+        return timeout
+
+    def calls_left(self):
+        with self._counter_lock:
+            return self.max_calls - self.calls
+
+    def record_usage(self, tokens, cost):
+        with self._counter_lock:
+            self.tokens += tokens
+            if cost is not None:
+                self.cost_usd += float(cost)
+                self.cost_reports += 1
+
+    def snapshot(self):
+        with self._counter_lock:
+            return dict(nodesLimit=self.max_nodes, secondsLimit=self.max_seconds,
+                        callsLimit=self.max_calls, calls=self.calls, tokens=self.tokens,
+                        elapsedSeconds=round(time.monotonic() - self.started, 3),
+                        costUSD=self.cost_usd if self.cost_reports == self.calls else None)
+
+
+active_budget = ContextVar("active_budget", default=None)

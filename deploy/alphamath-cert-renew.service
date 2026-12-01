@@ -1,0 +1,6 @@
+[Unit]
+Description=Renew AlphaMath HTTPS certificate
+
+[Service]
+Type=oneshot
+ExecStart=/opt/alphamath-acme/bin/certbot renew --cert-name alphamath-ip --quiet --deploy-hook "/usr/bin/systemctl reload nginx"

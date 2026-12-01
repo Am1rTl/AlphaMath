@@ -6,8 +6,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>MathAG · AlphaProof Simulator</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
-  <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
 
 <body>
@@ -31,6 +29,7 @@
         </div>
       </div>
       <div class="status-group">
+        <a href="/settings">Settings</a>
         <div id="status-indicator">STATUS: READY</div>
         <div id="phase-indicator">PHASE: idle</div>
         <div id="beam-indicator">BEAM_WIDTH: 3</div>
@@ -43,6 +42,26 @@
           <label for="problem-input">Problem statement or Lean theorem header ending in <code>:= by</code></label>
           <textarea id="problem-input" rows="4" spellcheck="false"></textarea>
         </div>
+        <div class="model-controls">
+          <label for="model-input">Model</label>
+          <input id="model-input" list="model-list" value="{{ model }}" spellcheck="false">
+          <datalist id="model-list"></datalist>
+          <label for="reasoning-effort">Reasoning effort</label>
+          <select id="reasoning-effort">
+            <option value="">Model default</option>
+            {% for effort in reasoning_efforts %}<option value="{{ effort }}">{{ effort }}</option>{% endfor %}
+          </select>
+          <label for="service-tier">Service tier</label>
+          <select id="service-tier">
+            <option value="">Provider default</option>
+            {% for tier in service_tiers %}<option value="{{ tier }}">{{ tier }}</option>{% endfor %}
+          </select>
+          <button id="apply-model" hidden>Apply model settings</button>
+          <button id="pause-task" hidden>Pause</button>
+          <button id="stop-task" hidden>Stop task</button>
+          <small id="task-feedback" role="status"></small>
+        </div>
+        <select id="proposals" aria-label="Select a proposed Lean statement" hidden></select>
         <button id="solve-button" class="primary">PROVE</button>
       </section>
 
@@ -54,6 +73,13 @@
       <section class="dashboard">
         <div class="panel tree-panel">
           <div class="panel-header">Parallel Beam Search</div>
+          <nav id="tree-controls" aria-label="Proof tree navigation">
+            <button id="tree-parent" disabled>Parent</button>
+            <button id="tree-prev" disabled>Previous</button>
+            <span id="tree-range" aria-live="polite"></span>
+            <button id="tree-next" disabled>Next</button>
+            <button id="tree-proof" hidden>Verified proof</button>
+          </nav>
           <div id="tree-wrapper">
             <svg id="tree-canvas"></svg>
           </div>

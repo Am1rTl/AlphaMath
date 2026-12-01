@@ -38,6 +38,15 @@ def generate_proof_plan(problem: str, theorem_code: str) -> str:
     return response or "Proceed by logical deduction."
 
 
+def proof_excerpt(code: str, limit: int = 16000) -> str:
+    """Bound the growing proof history in prompts. Lean always receives the original."""
+    if len(code) <= limit:
+        return code
+    marker = "\n-- [middle of proof omitted from model input]\n"
+    prefix = limit // 3
+    return code[:prefix] + marker + code[-(limit - prefix - len(marker)):]
+
+
 def generate_next_tactic(
     goal_state: str, 
     history: str, 
@@ -126,7 +135,7 @@ def generate_next_tactic(
     {hints_text}
 
     Previous code:
-    {history}
+    {proof_excerpt(history)}
 
     Current Goal State:
     {goal_state}
@@ -197,10 +206,11 @@ def generate_refinements_llm(
     else:
         hints_text = ""
 
+    context_text = f"Existing Lean context:\n{context}\n" if context else ""
     user_prompt = f"""
     You are AlphaProof's planner. The theorem is: {problem}
     The current strategy is: {strategy}
-    {f"Existing Lean context:\n{context}\n" if context else ""}
+    {context_text}
 
     {hints_text}
 
@@ -225,10 +235,11 @@ def generate_refinements_llm(
 
 
 def formalize_llm(problem: str, tactic: str, context: str = "") -> Dict[str, str]:
+    context_text = f"Existing Lean context:\n{context}\n" if context else ""
     user_prompt = f"""
     Problem: {problem}
     Sub-goal: {tactic}
-    {f"Existing Lean context:\n{context}\n" if context else ""}
+    {context_text}
 
     Write Lean 4 code that proves the stated sub-goal.
     Respond with JSON {{"code": "<Lean snippet>", "comment": "optional explanation"}}.
@@ -258,11 +269,13 @@ def repair_llm(
     context: str = "",
     goal_state: str = "",
 ) -> Dict[str, str]:
+    context_text = f"Existing Lean context:\n{context}\n" if context else ""
+    goal_text = f"Current Lean goal state:\n{goal_state}\n" if goal_state else ""
     user_prompt = f"""
     Problem: {problem}
     Sub-goal: {tactic}
-    {f"Current Lean goal state:\n{goal_state}\n" if goal_state else ""}
-    {f"Existing Lean context:\n{context}\n" if context else ""}
+    {goal_text}
+    {context_text}
 
     The previous Lean code failed to compile:
     ```
@@ -439,14 +452,12 @@ You are a helpful math tutor. We have successfully proved a theorem in Lean 4.
 Original Problem:
 {problem}
 
-Final Lean 4 Code:
-{lean_code}
+Verified Lean proof (long proofs are excerpted):
+{proof_excerpt(lean_code)}
 
-Please provide a response in the following format:
-1. **Explanation**: A brief, clear English summary of the proof strategy (2-3 sentences). Explain *why* this works (e.g. "We used proof by contradiction..." or "We applied the theorem Int.even_pow...").
-2. **Code**: The provided Lean code inside a markdown block.
-
-Do NOT output JSON. Output valid Markdown text.
+In two or three sentences, explain the strategy supported by the visible proof.
+If a middle section is omitted, describe only what the visible steps establish.
+Return only the explanation. The application attaches the exact checked code.
 """
 
     # Используем обычный chat (не chat_json), так как нам нужен текст
@@ -459,7 +470,7 @@ Do NOT output JSON. Output valid Markdown text.
             {"role": "user", "content": user_prompt},
         ]
     )
-    return response
+    return f"{response.strip()}\n\n```lean\n{lean_code}\n```"
 
 
 def select_premises_llm(problem: str, goal_state: str, candidates: List[Dict[str, str]]) -> List[Dict[str, str]]:
