@@ -738,8 +738,9 @@ class SearchManager:
                 plan = "Outline a promising proof strategy internally, then propose its first concrete Lean steps."
             token = spare_proposal.set(bool(index))
             try:
+                routing_id = f"alphamath-{session.id}-{session.report.get('attempt', 1)}-{node.id}-{index}"
                 generated = generate_next_tactic(node.goal_state or node.details, node.lean_code,
-                                                 hints=retrieved_hints, plan=plan)
+                                                 hints=retrieved_hints, plan=plan, routing_id=routing_id)
                 # Retry bookkeeping belongs to the verifier, not the model response.
                 return [{key: item[key] for key in ("idea", "tactic") if key in item}
                         if isinstance(item, dict) else item for item in generated]
@@ -773,8 +774,12 @@ class SearchManager:
                     usable = True
                     yield batch
         if not usable and errors:
-            first = next((error for error in errors if isinstance(error, PermanentProviderError)), errors[0])
-            raise first
+            permanent = next((error for error in errors if isinstance(error, PermanentProviderError)), None)
+            if permanent:
+                raise permanent
+            # One request may receive a cooldown while its siblings time out.
+            cooldown = max(errors, key=lambda error: getattr(error, "retry_after", 0))
+            raise cooldown
         if errors:
             session.logs.append(_log_entry(f"{len(errors)} proposal request(s) failed; using available tactics.", "warning"))
 

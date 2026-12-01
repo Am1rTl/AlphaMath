@@ -7,7 +7,7 @@ from unittest.mock import patch
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from openrouter_client import OpenRouterClient, PermanentProviderError, TransientProviderError
+from openrouter_client import OpenRouterClient, PermanentProviderError, ProviderReadTimeout, TransientProviderError
 from generation_limits import GenerationSlots
 from research import BudgetExceeded, SearchBudget, active_budget
 
@@ -42,6 +42,40 @@ class TestResponsesClient(unittest.TestCase):
         finally:
             active_budget.reset(token)
         post.assert_called_once()
+
+    @patch.dict(os.environ, {"LLM_WIRE_API": "responses", "OPENROUTER_API_KEY": "test"})
+    @patch("openrouter_client.time.sleep")
+    @patch("openrouter_client.httpx.post", side_effect=httpx.ReadTimeout("details"))
+    def test_background_tactic_read_timeout_can_move_on_without_resubmitting(self, post, sleep):
+        from llm_prompts import generate_next_tactic
+        token = active_budget.set(SearchBudget(max_calls=3, reasoning_effort="xhigh"))
+        try:
+            with self.assertRaises(ProviderReadTimeout):
+                generate_next_tactic("⊢ True", "theorem true_test : True := by")
+        finally:
+            active_budget.reset(token)
+        post.assert_called_once()
+        self.assertNotIn("retry_read_timeout", post.call_args.kwargs["json"])
+        self.assertEqual(post.call_args.kwargs["json"]["reasoning"], {"effort": "xhigh"})
+        sleep.assert_not_called()
+
+    @patch("openrouter_client.time.sleep")
+    @patch("openrouter_client.httpx.post")
+    def test_preview_and_chat_can_retry_a_read_timeout(self, post, sleep):
+        for wire in ("responses", "chat_completions"):
+            with self.subTest(wire=wire), patch.dict(os.environ, {"LLM_WIRE_API": wire}):
+                success = ({"status": "completed", "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}
+                    if wire == "responses" else {"choices": [{"message": {"content": "ok"}}]})
+                post.side_effect = [httpx.ReadTimeout("details"), httpx.Response(200, json=success)]
+                budget = SearchBudget(max_calls=2, max_seconds=45)
+                token = active_budget.set(budget)
+                try:
+                    self.assertEqual(OpenRouterClient(api_key="test").chat(
+                        [], retry_read_timeout=(wire == "responses")), "ok")
+                finally:
+                    active_budget.reset(token)
+                self.assertEqual(budget.calls, 2)
 
     @patch.dict(os.environ, {"LLM_WIRE_API": "responses"})
     @patch("openrouter_client.httpx.post")

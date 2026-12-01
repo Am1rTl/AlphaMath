@@ -51,7 +51,8 @@ def generate_next_tactic(
     goal_state: str, 
     history: str, 
     hints: Optional[List[Dict[str, str]]] = None,
-    plan: str = ""
+    plan: str = "",
+    routing_id: str = "",
 ) -> List[dict | str]:
     hints_text = "\n".join(f"{h.get('name', '')}: {h.get('statement', '')}" for h in hints or [])
     user_prompt = f"""
@@ -87,7 +88,9 @@ def generate_next_tactic(
                 "content": "You are a Lean 4 mathematician exploring candidate proofs.",
             },
             {"role": "user", "content": user_prompt},
-        ]
+        ],
+        retry_read_timeout=False,
+        extra_headers={"X-Session-ID": routing_id} if routing_id else {},
     )
     return response.get("tactics") or []
 

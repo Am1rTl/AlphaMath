@@ -46,6 +46,10 @@ class TransientProviderError(OpenRouterError):
         self.retry_after = retry_after
 
 
+class ProviderReadTimeout(TransientProviderError):
+    """The provider failed to produce a response before the read deadline."""
+
+
 class OutputLimitReached(OpenRouterError):
     """Provider explicitly stopped generating because its output allowance was used."""
 
@@ -108,7 +112,7 @@ class OpenRouterClient:
         except TimeoutError as exc:
             raise BudgetExceeded(str(exc)) from exc
         except httpx.ReadTimeout as exc:
-            raise TransientProviderError(
+            raise ProviderReadTimeout(
                 f"Provider read timed out after {read_timeout:g}s (ReadTimeout)"
             ) from exc
         except httpx.TransportError as exc:
@@ -193,7 +197,7 @@ class OpenRouterClient:
             print("[LLM REQUEST]", messages, "\n[LLM RESPONSE]", text)
         return text
 
-    def chat(self, messages: List[Dict[str, str]], **kwargs: Any) -> str:
+    def chat(self, messages: List[Dict[str, str]], *, retry_read_timeout: bool = True, **kwargs: Any) -> str:
         budget = active_budget.get()
         limit = (budget.max_output_tokens if budget and budget.max_output_tokens is not None
                  else int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "8192")))
@@ -215,6 +219,10 @@ class OpenRouterClient:
                     raise
                 output_tokens = limit
             except TransientProviderError as exc:
+                # The search can spend the remaining round on a different open goal.
+                if (budget and self.wire_api == "responses" and not retry_read_timeout
+                        and isinstance(exc, ProviderReadTimeout)):
+                    raise
                 if spare_proposal.get() or retries >= 2 or (budget and not budget.calls_left()):
                     raise
                 delay = max(exc.retry_after, 2 ** retries + random.uniform(0, 0.25))

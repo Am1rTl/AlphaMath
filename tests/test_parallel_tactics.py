@@ -10,6 +10,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from generation_limits import GenerationSlots, NoSpareSlot, spare_proposal
+from openrouter_client import ProviderReadTimeout, TransientProviderError
 from research import BudgetExceeded, SearchBudget, active_budget
 from search_manager import SearchManager, SearchNode, SearchSession
 
@@ -29,6 +30,8 @@ class TestParallelTactics(unittest.TestCase):
         def post(url, *, json, **kwargs):
             self.assertEqual(json["max_output_tokens"], 1500)
             self.assertEqual(json["model"], "test")
+            self.assertEqual(kwargs["headers"]["X-Session-ID"],
+                             f"alphamath-s-1-n-{int(spare_proposal.get())}")
             overlap.wait(timeout=3)
             tactics = '["extra","shared"]' if spare_proposal.get() else '["main","shared"]'
             return httpx.Response(200, json={
@@ -103,6 +106,25 @@ class TestParallelTactics(unittest.TestCase):
                 finally:
                     spare_proposal.reset(token)
             self.assertTrue(future.result(timeout=2))
+
+    def test_explicit_cooldown_wins_over_sibling_read_timeout(self):
+        manager = SearchManager.__new__(SearchManager)
+        manager._retrieve_hints = Mock(return_value=[])
+        manager.queue = Mock()
+        manager.queue.has_ready_waiter.return_value = False
+        node = SearchNode("n", None, 2, "n", "", "pending", 1, lean_code="theorem t : True := by")
+        session = SearchSession("s", "Prove True", "running", budget=SearchBudget(max_calls=2))
+
+        def propose(*args, **kwargs):
+            if spare_proposal.get():
+                raise TransientProviderError("Provider returned HTTP 429", retry_after=60)
+            raise ProviderReadTimeout("Provider read timed out")
+
+        with patch("search_manager.provider_slots", GenerationSlots(2)), \
+                patch("search_manager.generate_next_tactic", side_effect=propose):
+            with self.assertRaises(TransientProviderError) as error:
+                list(manager._generate_tactics(session, node))
+        self.assertEqual(error.exception.retry_after, 60)
 
     def test_lowering_live_limit_keeps_running_calls_and_holds_next_request(self):
         slots = GenerationSlots(2)
