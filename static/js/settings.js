@@ -1,6 +1,30 @@
 const form = document.getElementById("settings-form");
 const feedback = document.getElementById("settings-feedback");
 const counts = document.getElementById("queue-counts");
+const resources = document.getElementById("resource-counts");
+
+function showActivity(data) {
+  counts.textContent = `${data.queue.running} running · ${data.queue.queued} queued`;
+  resources.textContent = `Lean checks ${data.lean.active} / ${data.lean.limit} · Peak ${data.lean.peak} · Model requests ${data.provider.active} / ${data.provider.limit}`;
+}
+
+let refreshing = false;
+async function refreshActivity() {
+  if (document.hidden || refreshing) return;
+  refreshing = true;
+  try {
+    const response = await fetch("/api/settings", {cache: "no-store"});
+    if (!response.ok) throw new Error();
+    showActivity(await response.json());
+  } catch {
+    resources.textContent = "Live resource counts unavailable.";
+  } finally {
+    refreshing = false;
+  }
+}
+setInterval(refreshActivity, 5000);
+document.addEventListener("visibilitychange", refreshActivity);
+
 form.addEventListener("submit", async event => {
   event.preventDefault();
   const settings = Object.fromEntries(Array.from(new FormData(form), ([key, value]) => [key, Number(value)]));
@@ -12,7 +36,7 @@ form.addEventListener("submit", async event => {
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || response.statusText);
-    counts.textContent = `${data.queue.running} running · ${data.queue.queued} queued`;
+    showActivity(data);
     feedback.textContent = "Settings saved.";
   } catch (error) {
     feedback.textContent = error.message;

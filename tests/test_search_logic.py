@@ -3,6 +3,7 @@ import sqlite3
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -40,7 +41,7 @@ class TestSearchLogic(unittest.TestCase):
         self.session.lean.verify.return_value = (False, "error", "")
         self.manager._expand_node(self.session, self.root)
         checks = [call.args[0] for call in self.session.lean.verify.call_args_list]
-        self.assertEqual(checks, ["import Mathlib\n\nA\n  skip", "import Mathlib\n\nB\n  skip"])
+        self.assertCountEqual(checks, ["import Mathlib\n\nA\n  skip", "import Mathlib\n\nB\n  skip"])
         self.assertIsNone(self.manager._select_node(self.session))
 
     def test_model_and_time_limits(self):
@@ -146,7 +147,8 @@ class TestAdaptiveBranches(unittest.TestCase):
         manager._generate_tactics = Mock(return_value=[
             {"idea": f"Approach {i}", "tactic": f"step{i}"} for i in range(10)
         ] + ["step1"])
-        session.lean.verify.side_effect = [(True, "", "⊢ True")] * 9 + [(False, "unknown tactic", "")]
+        session.lean.verify.side_effect = lambda text, timeout: (
+            (False, "unknown tactic", "") if text.endswith("step9") else (True, "", "⊢ True"))
         manager._expand_node(session, node)
         self.assertEqual(len(node.children), 10)
         self.assertEqual(session.nodes[node.children[8]].name, "Approach 8")
@@ -165,7 +167,8 @@ class TestLeanDiagnostics(unittest.TestCase):
         self.manager._generate_tactics = Mock(return_value=["simplify", "exact?"])
 
     def test_slow_check_retried_once_other_proposals_still_run(self):
-        self.session.lean.verify.side_effect = [(False, "Lean check timed out", "")] * 2 + [(True, "", "⊢ True")]
+        self.session.lean.verify.side_effect = lambda text, timeout: (
+            (False, "Lean check timed out", "") if text.endswith("simplify") else (True, "", "⊢ True"))
         self.manager._expand_node(self.session, self.node)
         self.assertEqual(self.session.lean.verify.call_count, 3)
         statuses = [self.session.nodes[c].status for c in self.node.children]
@@ -184,8 +187,30 @@ class TestLeanDiagnostics(unittest.TestCase):
         self.session.budget = SearchBudget(max_calls=1)
         self.session.lean.verify.return_value = (True, "", "⊢ True")
         self.manager._expand_node(self.session, self.node)
-        self.assertEqual(self.session.lean.verify.call_count, 3)
+        retried = [call for call in self.session.lean.verify.call_args_list if call.args[0].endswith("simplify")]
+        self.assertEqual(len(retried), 2)
+        self.assertEqual(len(self.node.children), 2)
         self.manager._generate_tactics.assert_called_once()
+
+    @patch("search_manager.lean_slots.limit", 3)
+    def test_sibling_checks_overlap_and_preserve_budget_and_order(self):
+        both = threading.Barrier(2)
+        second_done = threading.Event()
+        self.session.budget.max_nodes = 3  # Root plus two siblings in this round.
+        self.manager._generate_tactics.return_value = ["slow", "fast", "later"]
+        def verify(text, timeout):
+            both.wait(timeout=3)
+            if text.endswith("slow"):
+                self.assertTrue(second_done.wait(3))
+            else:
+                second_done.set()
+            return True, "", "⊢ True"
+        self.session.lean.verify.side_effect = verify
+        with self.assertRaisesRegex(BudgetExceeded, "Node limit"):
+            self.manager._expand_node(self.session, self.node)
+        self.assertEqual(self.session.lean.verify.call_count, 2)
+        self.assertEqual([self.session.nodes[c].name for c in self.node.children], ["slow", "fast"])
+        self.assertEqual([p["tactic"] for p in self.node.proposals], ["later"])
 
     def test_legacy_recovery_is_idempotent(self):
         syntax = "have hav\u200b\u200boid := h"

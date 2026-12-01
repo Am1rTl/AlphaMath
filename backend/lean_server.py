@@ -5,7 +5,10 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
+
+from lean_limits import lean_slots
 
 
 LEAN_TIMEOUT = "Lean check timed out"
@@ -42,29 +45,38 @@ class LeanServerProcess:
                         "--nofile=32768", "--nproc=256", "--",
                         "/lean/bin/lean", "-j2", "-M2048", "--stdin", "--json"]
         self.lock = threading.Lock()
-        self.process = None
+        self.processes = set()
         self.closed = False
-        self.axioms = ""
+        self.output = threading.local()
 
     def verify(self, text: str, timeout: float = 60):
-        self.axioms = ""
+        deadline = time.monotonic() + min(timeout, 90)
+        self.output.axioms = ""
+        try:
+            with lean_slots.slot(timeout=min(timeout, 90)):
+                if time.monotonic() >= deadline:
+                    return False, LEAN_TIMEOUT, ""
+                return self._run(text, deadline)
+        except TimeoutError:
+            return False, LEAN_TIMEOUT, ""
+
+    def _run(self, text, deadline):
         with tempfile.TemporaryFile() as output:
             with self.lock:
                 if self.closed:
                     return False, "Lean session stopped", ""
-                self.process = subprocess.Popen(self.command, cwd="/", env={},
-                                                stdin=subprocess.PIPE, stdout=output,
-                                                stderr=subprocess.STDOUT)
-                proc = self.process
+                proc = subprocess.Popen(self.command, cwd="/", env={},
+                                        stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
+                self.processes.add(proc)
             try:
-                proc.communicate(text.encode(), timeout=min(timeout, 90))
+                proc.communicate(text.encode(), timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.communicate()
                 return False, LEAN_TIMEOUT, ""
             finally:
                 with self.lock:
-                    self.process = None
+                    self.processes.discard(proc)
             output.seek(0)
             raw = output.read().decode(errors="replace")
         goals = []
@@ -88,7 +100,7 @@ class LeanServerProcess:
                     msg = f"{msg} (line {line_no}, column {column})\n{snippet}"
                 return False, msg, ""
             elif item.get("severity") == "information" and item.get("pos", {}).get("line") == len(text.splitlines()):
-                self.axioms = msg
+                self.output.axioms = msg
         if proc.returncode == 1 and goals:
             return True, "Open goals", "\n\n".join(goals)
         if proc.returncode or goals:
@@ -111,7 +123,7 @@ class LeanServerProcess:
         ok, message, goals = self.verify(source + f"\n#print axioms {name}", timeout)
         if not ok or goals:
             return False, message
-        report = self.axioms.strip()
+        report = self.output.axioms.strip()
         if report == f"'{name}' does not depend on any axioms":
             return True, report
         match = re.fullmatch(re.escape(f"'{name}' depends on axioms: ") + r"\[([^\]]*)\]", report)
@@ -122,5 +134,5 @@ class LeanServerProcess:
     def shutdown(self):
         with self.lock:
             self.closed = True
-            if self.process is not None:
-                self.process.kill()
+            for proc in self.processes:
+                proc.kill()

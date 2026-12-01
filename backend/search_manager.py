@@ -21,9 +21,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from itertools import zip_longest
 
+from premise_index import PremiseIndex
 from generation_limits import NoSpareSlot, provider_slots, spare_proposal
 from search_queue import SearchQueue, SearchSettings
 from lean_server import LEAN_TIMEOUT, LeanServerProcess
+from lean_limits import lean_slots
 from llm_prompts import (
     formalize_llm,
     generate_refinements_llm,
@@ -31,7 +33,6 @@ from llm_prompts import (
     generate_next_tactic,
     formalize_problem_statement,
     score_tactic_llm,
-    evaluate_goal_llm,
     repair_llm,
     summarize_llm,
     explain_proof_to_human,
@@ -56,6 +57,19 @@ def _log_entry(message: str, entry_type: str = "info") -> Dict[str, str]:
         "message": message,
         "type": entry_type,
     }
+
+
+def _goal_progress(previous: str, current: str) -> float:
+    """Break search ties using Lean's open goals; equal scores retain proposal order."""
+    if not current.strip():
+        return 1.0
+    if " ".join(previous.split()) == " ".join(current.split()):
+        return 0.25
+    # Splitting a theorem into subgoals can be worthwhile. Give ordinary changed
+    # states the same prior and a modest bonus for discharging an obligation.
+    previous_goals = len(re.findall(r"^\s*⊢", previous, re.MULTILINE))
+    current_goals = len(re.findall(r"^\s*⊢", current, re.MULTILINE))
+    return 0.75 if 0 < current_goals < previous_goals else 0.5
 
 
 @dataclass
@@ -106,6 +120,7 @@ class SearchManager:
         self.logger = logger
         self.index_path = BASE_DIR / "backend" / "mathlib_index.json"
         self.mathlib_docs: List[Dict[str, str]] = []
+        self.premise_index = None
         self.embedding_model = None
         self.embedding_matrix: Optional[np.ndarray] = None
         
@@ -398,15 +413,10 @@ class SearchManager:
         
         # Если векторов нет, используем старый текстовый поиск как фоллбэк
         if not initial_candidates:
-            # Fallback: simple keyword search
-            tokens = query.lower().split()
-            scored = []
-            for doc in self.mathlib_docs:
-                text = f"{doc.get('name', '')} {doc.get('statement', '')}".lower()
-                score = sum(1 for tok in tokens if tok in text)
-                scored.append((score, doc))
-            scored.sort(key=lambda x: x[0], reverse=True)
-            initial_candidates = [doc for score, doc in scored[:20] if score > 0]
+            with self._index_lock:
+                if self.premise_index is None:
+                    self.premise_index = PremiseIndex(self.mathlib_docs)
+            initial_candidates = self.premise_index.search(query, retrieve_k)
 
         # 2. ЭТАП PREMISE SELECTION (Умный отбор через LLM)
         # Если у нас есть кандидаты и контекст (цель), просим LLM выбрать лучших
@@ -799,9 +809,12 @@ class SearchManager:
                     ancestor.status = "expanded"
             session.logs.append(_log_entry(f"Recovered candidate for Lean recheck: {leaf.name}", "system"))
 
-    def _check_with_retry(self, session, node, stage, limit, check):
-        remaining = session.budget.remaining()
-        result = check(min(limit, remaining))
+    def _check_with_retry(self, session, node, stage, limit, check, initial=None):
+        if initial is None:
+            duration = min(limit, session.budget.remaining())
+            result = check(duration)
+        else:
+            result, duration = initial
         if result[0] or result[1] != LEAN_TIMEOUT or session.stop_event.is_set():
             return result
         proposal = node.proposals[0]
@@ -811,7 +824,7 @@ class SearchManager:
         if stage in retried:
             return result
         retried.append(stage)
-        session.logs.append(_log_entry(f"Lean {stage} timed out after {min(limit, remaining):.1f}s; retry scheduled.", "warning"))
+        session.logs.append(_log_entry(f"Lean {stage} timed out after {duration:.1f}s; retry scheduled.", "warning"))
         # At a round deadline the proposal and retry marker survive the checkpoint.
         remaining = session.budget.remaining()
         max_attempts = session.report.get("maxAttempts", 1)
@@ -819,6 +832,34 @@ class SearchManager:
         if remaining < min(limit, session.budget.max_seconds) and another_attempt:
             raise BudgetExceeded("Deferring Lean retry to the next attempt")
         return check(min(limit, remaining))
+
+    def _checked_proposals(self, session, node, is_header, local_result):
+        """Check bounded groups in parallel; the search worker consumes them in model order."""
+        limit = 90.0 if is_header else 60.0
+
+        def verify(proposal):
+            tactic = proposal["tactic"]
+            if is_header:
+                source = tactic if tactic.startswith("import ") else f"import Mathlib\n\n{tactic}"
+                check_source = source + "\n  skip"
+            else:
+                indented = "\n".join("  " + line for line in tactic.splitlines())
+                check_source = source = f"{node.lean_code}\n{indented}"
+            duration = min(limit, session.budget.remaining())
+            result = local_result or session.lean.verify(check_source, timeout=duration)
+            return proposal, source, check_source, (result, duration)
+
+        while node.proposals and not (session.pause_requested.is_set() or session.stop_event.is_set()):
+            used = len(session.nodes) - session.report.get("roundStartNodes", 0)
+            available = session.budget.max_nodes - used
+            if available <= 0:
+                raise BudgetExceeded("Node limit reached")
+            batch = node.proposals[:min(lean_slots.limit, available)]
+            if len(batch) == 1:
+                yield verify(batch[0])
+            else:
+                with ThreadPoolExecutor(max_workers=len(batch)) as workers:
+                    yield from workers.map(verify, batch)
 
     def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))
@@ -861,49 +902,29 @@ class SearchManager:
 
         # 2. Проверка кандидатов
         created_children = any(session.nodes[c].status not in {"failed", "rejected", "timed_out"} for c in node.children)
-        proposals = self._proposals(candidates)
-        eligible = [t for t in proposals if is_root_formalization or local_result or t not in node.tried]
-        node.proposals = [proposals[t] for t in eligible[:session.beam_width]]
-        while node.proposals:
-            if session.pause_requested.is_set():
-                return
-            proposal = node.proposals[0]
-            candidate = (proposal["tactic"] if isinstance(proposal, dict) else proposal).strip()
-            if not is_root_formalization:
-                candidate = self._clean_tactic(candidate)
-                if candidate in node.tried:
-                    node.proposals.pop(0)
-                    continue
-            idea = proposal.get("idea") if isinstance(proposal, dict) else None
-            label = idea.strip()[:180] if isinstance(idea, str) and idea.strip() else candidate[:100]
-            if session.stop_event.is_set():
-                return
-            if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
-                raise BudgetExceeded("Node limit reached")
-            session.budget.remaining()
+        prepared = {}
+        for tactic, proposal in self._proposals(candidates).items():
+            candidate = tactic if is_root_formalization else self._clean_tactic(tactic)
+            if candidate in node.tried and not (is_root_formalization or local_result):
+                continue
             if re.search(r"\b(sorry|admit)\b", candidate):
-                node.proposals.pop(0)
                 session.logs.append(_log_entry("Skipped candidate containing a proof placeholder.", "warning"))
                 continue
-            
-            # [FIX] Добавляем 'skip', чтобы Lean не падал с ошибкой "unexpected end of input"
-            # если код заканчивается на ':= by'.
-            if is_root_formalization:
-                # Код для проверки (с фиктивной тактикой)
-                storage_code = candidate if candidate.startswith("import ") else f"import Mathlib\n\n{candidate}"
-                verification_code = f"{storage_code}\n  skip"
-            else:
-                indented = "\n".join("  " + line for line in candidate.splitlines())
-                verification_code = f"{context_code}\n{indented}"
-                storage_code = verification_code
-
-            # [FIX] Увеличиваем таймаут до 60 секунд для импорта Mathlib
-            verify_timeout = 90.0 if is_root_formalization else 60.0
-            
-            # Проверяем verification_code, но сохраняем storage_code
-            success, msg, new_goal_state = local_result or self._check_with_retry(
+            record = dict(proposal) if isinstance(proposal, dict) else {}
+            record["tactic"] = candidate
+            prepared.setdefault(candidate, record)
+        node.proposals = list(prepared.values())[:session.beam_width]
+        verify_timeout = 90.0 if is_root_formalization else 60.0
+        for proposal, storage_code, verification_code, initial in self._checked_proposals(
+                session, node, is_root_formalization, local_result):
+            if session.stop_event.is_set():
+                return
+            candidate = proposal["tactic"]
+            idea = proposal.get("idea")
+            label = idea.strip()[:180] if isinstance(idea, str) and idea.strip() else candidate[:100]
+            success, msg, new_goal_state = self._check_with_retry(
                 session, node, "check", verify_timeout,
-                lambda timeout: session.lean.verify(verification_code, timeout=timeout))
+                lambda timeout: session.lean.verify(verification_code, timeout=timeout), initial)
             if session.stop_event.is_set():
                 return
 
@@ -935,9 +956,7 @@ class SearchManager:
                     session.report.update(statement=ancestor.lean_code, axioms=report)
                 child_status = "verified" if is_complete else "pending"
                 
-                score = 1.0
-                if not is_root_formalization and not is_complete and session.budget.calls < session.budget.max_calls - 1:
-                    score = evaluate_goal_llm(session.problem, new_goal_state)
+                score = _goal_progress(node.goal_state, new_goal_state)
 
                 # Обрезаем длинные названия для UI
                 display_name = "Formal statement" if is_root_formalization else label
@@ -1000,6 +1019,9 @@ class SearchManager:
             node.proposals.pop(0)
             if not is_root_formalization and not local_result:
                 node.tried.append(candidate)
+
+        if node.proposals:
+            return  # Pause or stop left this node partially checked.
 
         # 3. Обновляем статус родителя
         if created_children:

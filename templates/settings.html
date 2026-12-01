@@ -10,6 +10,7 @@
     <a href="/">← Proof explorer</a>
     <h1>Search settings</h1>
     <p id="queue-counts">{{ counts.running }} running · {{ counts.queued }} queued</p>
+    <p id="resource-counts">Lean checks {{ lean.active }} / {{ lean.limit }} · Peak {{ lean.peak }} · Model requests {{ provider.active }} / {{ provider.limit }}</p>
     <form id="settings-form" class="panel">
       <label for="maxConcurrent">Concurrent generations</label>
       <input type="number" id="maxConcurrent" name="maxConcurrent" min="1" max="64" required value="{{ settings.maxConcurrent }}">

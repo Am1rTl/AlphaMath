@@ -1,6 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -40,5 +42,19 @@ class TestLeanServer(unittest.TestCase):
                 self.assertIn("unreviewed", report)
                 header = "example : True := by"
                 self.assertTrue(lean.audit(header + "\n  trivial", header, 10)[0])
+                # Interleave two audits after Lean prints the declaration-specific report.
+                barrier = threading.Barrier(2)
+                verify = lean.verify
+                def simultaneous_report(text, timeout):
+                    result = verify(text, timeout)
+                    barrier.wait(timeout=10)
+                    return result
+                lean.verify = simultaneous_report
+                def audit(name):
+                    header = f"theorem {name} : True := by"
+                    return lean.audit(header + "\n  trivial", header, 10)
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    results = list(workers.map(audit, ["firstProof", "secondProof"]))
+                self.assertTrue(all(ok for ok, _ in results), results)
             finally:
                 lean.shutdown()

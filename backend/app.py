@@ -17,6 +17,8 @@ from openrouter_client import (
     REASONING_EFFORTS, SERVICE_TIERS, PermanentProviderError, TransientProviderError,
     available_models, default_model,
 )
+from generation_limits import provider_slots
+from lean_limits import lean_slots
 from research import SearchBudget, active_budget
 from llm_prompts import formalize_problem_statement
 from search_manager import LEAN_HEADER, SearchManager
@@ -122,7 +124,8 @@ search_manager.recover()
 @app.get("/settings")
 def settings_page():
     return render_template("settings.html", settings=asdict(search_manager.settings),
-                           counts=search_manager.queue.counts())
+                           counts=search_manager.queue.counts(), lean=lean_slots.snapshot(),
+                           provider=provider_slots.snapshot())
 
 
 @app.route("/api/settings", methods=["GET", "PUT"])
@@ -132,7 +135,8 @@ def settings_api():
             search_manager.update_settings(request.get_json())
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 422
-    return jsonify({"settings": asdict(search_manager.settings), "queue": search_manager.queue.counts()})
+    return jsonify({"settings": asdict(search_manager.settings), "queue": search_manager.queue.counts(),
+                    "lean": lean_slots.snapshot(), "provider": provider_slots.snapshot()})
 
 
 @app.route("/api/health", methods=["GET"])

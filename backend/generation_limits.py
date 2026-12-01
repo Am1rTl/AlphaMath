@@ -25,6 +25,10 @@ class GenerationSlots:
             self.limit = limit
             self.condition.notify_all()
 
+    def snapshot(self):
+        with self.condition:
+            return {"active": self.active, "limit": self.limit}
+
     def extra_capacity(self):
         with self.condition:
             # Leave one admission for the primary proposal.
