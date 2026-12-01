@@ -146,7 +146,33 @@
       </section>
       <section class="panel final-panel" aria-labelledby="result-heading">
         <h2 class="panel-header" id="result-heading">Proof result</h2>
-        <div id="final-answer" class="final-answer">Awaiting search.</div>
+        <p id="proof-result-status" class="proof-result-status" role="status">Awaiting search.</p>
+        <div id="proof-artifact" hidden>
+          <p class="proof-result-note">Lean checked the exact formal statement and its assumptions in this source. Review them against the problem you intended to solve.</p>
+          <div class="proof-actions">
+            <button id="copy-proof" type="button">Copy Lean source</button>
+            <a id="download-proof" download>Download .lean</a>
+            <span id="proof-copy-feedback" role="status"></span>
+          </div>
+          <pre id="verified-proof-source" class="verified-proof-source" tabindex="0" aria-label="Verified Lean source"></pre>
+          <details class="proof-audit">
+            <summary>Verification details</summary>
+            <h3 class="small">Axiom dependencies</h3>
+            <pre id="proof-axioms"></pre>
+            <p class="proof-result-note">The audit allows only the standard Lean axioms propext, Classical.choice and Quot.sound.</p>
+            <dl class="proof-environment">
+              <dt>Project Lean toolchain</dt><dd id="proof-toolchain"></dd>
+              <dt>Pinned Mathlib revision</dt><dd id="proof-mathlib"></dd>
+              <dt>Source SHA-256</dt><dd id="proof-digest"></dd>
+            </dl>
+            <p class="proof-result-note">Environment values record the project configuration, not an attestation of installed compiler or library binaries.</p>
+          </details>
+        </div>
+        <section id="proof-explanation" class="proof-explanation" aria-labelledby="proof-explanation-title" hidden>
+          <h3 id="proof-explanation-title">Model explanation</h3>
+          <p id="proof-explanation-note" class="proof-result-note"></p>
+          <div id="final-answer" class="final-answer"></div>
+        </section>
       </section>
     </main>
   </div>

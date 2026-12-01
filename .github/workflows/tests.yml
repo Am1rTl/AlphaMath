@@ -1,0 +1,46 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  proof-workflow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OPENROUTER_API_KEY: ""
+      ALPHAMATH_DB: ${{ runner.temp }}/alphamath-tests.db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install test runtime and Linux sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap zstd
+          bwrap --version
+          python -m pip install Flask==3.1.0 Flask-Cors==5.0.0 python-dotenv==1.0.1 httpx==0.28.1 openai==1.59.6 numpy==1.26.4
+      - name: Install the repository's pinned Lean toolchain
+        shell: bash
+        run: |
+          LEAN_VERSION="$(sed -n 's#^leanprover/lean4:##p' Lean/lean-toolchain)"
+          [[ "$LEAN_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]
+          LEAN_ARCHIVE="lean-${LEAN_VERSION#v}-linux"
+          curl --fail --location --retry 3 "https://github.com/leanprover/lean4/releases/download/${LEAN_VERSION}/${LEAN_ARCHIVE}.tar.zst" -o "$RUNNER_TEMP/lean.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$LEAN_ARCHIVE/bin" >> "$GITHUB_PATH"
+      - name: Test the backend, including sandboxed Lean replay
+        run: |
+          lean --version
+          python -m unittest discover -s tests -v
+      - name: Test proof result rendering
+        run: node --test tests/test_proof_result.mjs

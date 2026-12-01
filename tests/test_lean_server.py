@@ -1,14 +1,109 @@
 from concurrent.futures import ThreadPoolExecutor
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 from lean_server import LeanServerProcess
+
+
+class TestLeanAudit(unittest.TestCase):
+    """Target binding is checked even on hosts without a Lean installation."""
+
+    def setUp(self):
+        self.lean = LeanServerProcess.__new__(LeanServerProcess)
+        self.lean.output = threading.local()
+        self.lean.verify = Mock()
+
+    def _report(self, report):
+        def verify(source, timeout):
+            self.lean.output.axioms = report
+            return True, "Proof complete", ""
+        self.lean.verify.side_effect = verify
+
+    def test_rejects_decoy_theorem_before_running_compiler(self):
+        header = """theorem decoy : True := by
+  trivial
+axiom bad : False
+theorem target : False := by"""
+        ok, report = self.lean.audit(header + "\n  exact bad", header, 10)
+        self.assertFalse(ok)
+        self.assertIn("Invalid selected statement", report)
+        self.lean.verify.assert_not_called()
+
+    def test_ignores_declaration_text_inside_comments(self):
+        header = """/-
+theorem decoy : True := by
+-/
+theorem Selected.α₁' : True := by"""
+        self._report("'Selected.α₁'' does not depend on any axioms")
+        ok, _ = self.lean.audit(header + "\n  trivial", header, 10)
+        self.assertTrue(ok)
+        checked = self.lean.verify.call_args.args[0]
+        self.assertTrue(checked.endswith("\n#print axioms Selected.α₁'"))
+
+    def test_requires_exact_header_and_a_new_line(self):
+        header = "theorem target : True := by"
+        for source in [header, header + " trivial", header.replace("True", "False") + "\n  trivial"]:
+            with self.subTest(source=source):
+                ok, report = self.lean.audit(source, header, 10)
+                self.assertFalse(ok)
+                self.assertIn("does not extend", report)
+        self.lean.verify.assert_not_called()
+
+    def test_rejects_foreign_or_missing_axiom_report(self):
+        header = "theorem target : True := by"
+        for report in ["", "'decoy' does not depend on any axioms",
+                       "'target' depends on axioms: [unreviewed]",
+                       "'target' depends on axioms: [sorryAx]"]:
+            with self.subTest(report=report):
+                self._report(report)
+                self.assertFalse(self.lean.audit(header + "\n  trivial", header, 10)[0])
+
+    def test_preserves_reviewed_axiom_policy(self):
+        header = "theorem target : True := by"
+        for report in ["'target' does not depend on any axioms",
+                       "'target' depends on axioms: [propext, Classical.choice, Quot.sound]"]:
+            with self.subTest(report=report):
+                self._report(report)
+                self.assertTrue(self.lean.audit(header + "\n  trivial", header, 10)[0])
+
+    def test_example_is_renamed_at_the_parsed_declaration(self):
+        header = """/- example decoy -/
+example : True := by"""
+        self._report("'AlphaMathAuditedExample_fixture' does not depend on any axioms")
+        with patch("lean_server.uuid.uuid4") as unique:
+            unique.return_value.hex = "fixture"
+            self.assertTrue(self.lean.audit(header + "\n  trivial", header, 10)[0])
+        checked = self.lean.verify.call_args.args[0]
+        self.assertIn("/- example decoy -/\ntheorem AlphaMathAuditedExample_fixture : True", checked)
+        self.assertTrue(checked.endswith("\n#print axioms AlphaMathAuditedExample_fixture"))
+
+
+@unittest.skipUnless(shutil.which("lean"), "Lean toolchain required")
+class TestLeanAuditCompilerFixtures(unittest.TestCase):
+    """Compile only these fixed, trusted fixtures; no runtime sandbox fallback."""
+
+    def test_old_decoy_attack_is_valid_lean_but_is_now_rejected(self):
+        header = """theorem decoy : True := by
+  trivial
+axiom bad : False
+theorem target : False := by"""
+        source = header + "\n  exact bad"
+        compiled = subprocess.run(["lean", "--stdin", "--json"], input=source + "\n#print axioms decoy",
+                                  text=True, capture_output=True, timeout=20, check=False)
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        self.assertIn("'decoy' does not depend on any axioms", compiled.stdout)
+        lean = LeanServerProcess.__new__(LeanServerProcess)
+        lean.verify = Mock()
+        self.assertFalse(lean.audit(source, header, 10)[0])
+        lean.verify.assert_not_called()
 
 
 @unittest.skipUnless(shutil.which("lake"), "Lean toolchain required")
@@ -36,10 +131,10 @@ class TestLeanServer(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertIn("line 2, column", message)
                 self.assertIn("hav⟨U+200B⟩⟨U+200B⟩oid", message)
-                header = "axiom unreviewed : False\ntheorem checked : False := by"
+                header = "theorem decoy : True := by\n  trivial\naxiom unreviewed : False\ntheorem checked : False := by"
                 ok, report = lean.audit(header + "\n  exact unreviewed", header, 10)
                 self.assertFalse(ok)
-                self.assertIn("unreviewed", report)
+                self.assertIn("Invalid selected statement", report)
                 header = "example : True := by"
                 self.assertTrue(lean.audit(header + "\n  trivial", header, 10)[0])
                 # Interleave two audits after Lean prints the declaration-specific report.

@@ -174,7 +174,7 @@ class TestResponsesClient(unittest.TestCase):
                 finally:
                     active_budget.reset(token)
 
-    def test_long_proof_is_attached_verbatim(self):
+    def test_explanation_is_separate_and_long_prompt_is_bounded(self):
         from llm_prompts import explain_proof_to_human
         code = "theorem big : True := by\n" + "  skip\n" * 8000 + "  trivial"
         with patch("llm_prompts._client") as client:
@@ -183,7 +183,7 @@ class TestResponsesClient(unittest.TestCase):
         prompt = client.return_value.chat.call_args.args[0][-1]["content"]
         self.assertLess(len(prompt), 17000)
         self.assertIn("middle of proof omitted", prompt)
-        self.assertIn(code, answer)
+        self.assertEqual(answer, "Explanation")
 
 
     def test_generation_options_use_provider_wire_names(self):

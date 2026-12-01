@@ -402,7 +402,7 @@ Return only the explanation. The application attaches the exact checked code.
             {"role": "user", "content": user_prompt},
         ]
     )
-    return f"{response.strip()}\n\n```lean\n{lean_code}\n```"
+    return response.strip()
 
 
 def select_premises_llm(problem: str, goal_state: str, candidates: List[Dict[str, str]]) -> List[Dict[str, str]]:

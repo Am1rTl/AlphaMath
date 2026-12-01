@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
 from dotenv import load_dotenv
 from web_security import configure_web_access
 
@@ -22,7 +22,8 @@ from generation_limits import provider_slots
 from lean_limits import lean_slots
 from research import BudgetExceeded, SearchBudget, active_budget
 from llm_prompts import formalize_problem_statement
-from search_manager import LEAN_HEADER, SearchManager
+from search_manager import SearchManager
+from lean_statement import StatementValidationError, looks_like_lean_statement, parse_lean_statement
 
 load_dotenv()
 
@@ -201,7 +202,13 @@ def create_session():
         return jsonify({"error": "beamWidth must be a positive integer"}), 422
     if not problem:
         return jsonify({"error": "'problem' is required"}), 422
-    if not (LEAN_HEADER.match(problem) and problem.endswith(":= by")):
+    try:
+        statement = parse_lean_statement(problem)
+    except StatementValidationError as exc:
+        if looks_like_lean_statement(problem):
+            return jsonify({"error": str(exc)}), 422
+        statement = None
+    if statement is None:
         preview_budget = SearchBudget(max_calls=3, max_seconds=45, model=model,
                                       max_output_tokens=search_manager.settings.maxOutputTokens, **options)
         token = active_budget.set(preview_budget)
@@ -216,10 +223,17 @@ def create_session():
             return jsonify({"error": "Statement preview failed; check the application logs."}), 502
         finally:
             active_budget.reset(token)
-        headers = [h.strip() for h in headers if isinstance(h, str) and LEAN_HEADER.match(h.strip())
-                   and h.strip().endswith(":= by")]
+        validated = []
+        for header in headers:
+            try:
+                parsed = parse_lean_statement(header)
+            except StatementValidationError:
+                continue
+            if parsed.source not in validated:
+                validated.append(parsed.source)
+        headers = validated
         if not headers:
-            return jsonify({"error": "No usable Lean statement generated"}), 422
+            return jsonify({"error": "No supported single Lean theorem header was generated"}), 422
         return jsonify({"status": "review", "statements": headers[:3], "usage": preview_budget.snapshot()})
     limits = search_manager.settings
     budget = SearchBudget(model=model, max_nodes=limits.maxNodes, max_calls=limits.maxCalls,
@@ -240,6 +254,21 @@ def create_session():
     session = search_manager.create_session(problem, beam_width=beam_width, budget=budget,
                                             max_attempts=max_attempts)
     return jsonify({"sessionId": session.id})
+
+
+@app.get("/api/session/<session_id>/proof")
+def download_proof(session_id):
+    exists, proof = search_manager.proof_artifact(session_id)
+    if not exists:
+        return jsonify({"error": "Session not found"}), 404
+    if proof is None:
+        return jsonify({"error": "No proof with the current statement and axiom audit is available"}), 409
+    response = Response(proof["leanCode"], content_type="text/plain; charset=utf-8")
+    response.headers["Content-Disposition"] = f'attachment; filename="alphamath-{proof["sha256"][:12]}.lean"'
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.cache_control.private = True
+    response.cache_control.no_store = True
+    return response
 
 
 @app.route("/api/session/<session_id>", methods=["GET"])
@@ -305,7 +334,8 @@ def control_session(session_id: str):
                         "serviceTier": session.report.get("serviceTier", "")})
     if command == "stop":
         if search_manager.stop_session(session_id):
-            return jsonify({"status": "stopped"})
+            session = search_manager.get_session(session_id)
+            return jsonify({"status": session.status if session else "stopped"})
         return jsonify({"error": "Session not found"}), 404
     return jsonify({"error": "Unsupported command"}), 400
 
