@@ -78,7 +78,7 @@ Use the pinned toolchain in `Lean/lean-toolchain` and the exact revisions in
 
 ```sh
 cd Lean
-lake exe cache get Mathlib.Data.Nat.Prime.Basic Mathlib.Data.Nat.Prime.Infinite Mathlib.SetTheory.Cardinal.Finite Mathlib.Tactic.Linarith
+lake exe cache get Mathlib
 lake build MathProject.KoblitzProgress
 cd ..
 python research/koblitz/replay.py --output /tmp/koblitz-replay

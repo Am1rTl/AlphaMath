@@ -1,5 +1,4 @@
-import Mathlib.Data.Nat.Prime.Defs
-import Mathlib.SetTheory.Cardinal.Finite
+import Mathlib
 
 namespace Koblitz
 

@@ -48,11 +48,11 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: Lean/.lake/packages
-          key: koblitz-mathlib-${{ runner.os }}-${{ hashFiles('Lean/lean-toolchain', 'Lean/lake-manifest.json') }}
+          key: koblitz-mathlib-full-${{ runner.os }}-${{ hashFiles('Lean/lean-toolchain', 'Lean/lake-manifest.json') }}
       - name: Fetch the required pinned Mathlib modules
         working-directory: Lean
         run: |
-          lake exe cache get Mathlib.Data.Nat.Prime.Basic Mathlib.Data.Nat.Prime.Infinite Mathlib.SetTheory.Cardinal.Finite Mathlib.Tactic.Linarith
+          lake exe cache get Mathlib
       - name: Compile all six partial lemmas
         working-directory: Lean
         run: lake build MathProject.KoblitzProgress
