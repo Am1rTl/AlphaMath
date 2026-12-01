@@ -17,6 +17,7 @@
       <div class="readouts">
         <div><h3>Search queue</h3><p id="queue-counts">{{ counts.running }} running · {{ counts.queued }} queued</p></div>
         <div><h3>Resource use</h3><p id="resource-counts">Lean checks {{ lean.active }} / {{ lean.limit }} · Peak {{ lean.peak }} · Model requests {{ provider.active }} / {{ provider.limit }}</p></div>
+        <div><h3>Reused Lean work</h3><p id="lean-reuse-counts">{{ lean_execution.cache.hits }} cached results · {{ lean_execution.workerReuses }} warm checks · {{ lean_execution.workers }} retained workers</p></div>
       </div>
     </section>
     <form id="settings-form">

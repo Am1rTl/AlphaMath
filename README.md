@@ -26,13 +26,13 @@ Older records without the new audit evidence remain visible as **Saved result**.
 | Component | Current behavior |
 | --- | --- |
 | Search | A tactic tree with UCT branch selection, visit counts, and local goal-progress scoring |
-| Verification | Each candidate runs in a fresh Lean process; a completed source receives independent replay and axiom checking |
+| Verification | Bounded sandboxed LSP workers reuse proof prefixes; exact checks are cached; completed proofs receive fresh independent replay and axiom checking |
 | Mathlib retrieval | Local name/statement index; semantic retrieval when a cached embedding model is available, with text retrieval as fallback |
 | Scheduling | Shared model and Lean concurrency limits, per-attempt budgets, pause/resume/stop, and persisted retries |
 | Persistence | SQLite sessions, tree nodes, logs, settings, and proof audit evidence |
 | Frontend | Vanilla JavaScript, virtualized tree rows, and a Canvas graph |
 
-Search paths store cumulative Lean source. Verification replays that source rather than retaining an incremental LSP proof state. See [how it works](docs/how-it-works.md) for the current architecture and trust boundaries.
+Search paths store complete Lean source for reproduction. During search, a shared worker pool updates persistent documents and lets Lean reuse unchanged prefixes. Exact completed checks are cached across search rounds; final audits always use a fresh compiler. See [Lean performance](docs/lean-performance.md) for resource limits, invalidation, measurements, and the cold-replay switch, and [how it works](docs/how-it-works.md) for the search architecture.
 
 ## Setup
 
@@ -76,6 +76,7 @@ The graph API returns a nullable `proof` object containing `nodeId`, `statement`
 python -m unittest discover -s tests -v
 node --test tests/test_proof_result.mjs
 python benchmarks/run.py
+python benchmarks/lean_checks.py --output /tmp/lean-checks.json
 ```
 
 The Python suite includes tests that require a working Lean sandbox; inspect reported skips. The JavaScript tests use Node's built-in test runner and add no frontend dependencies. The benchmark runs four fixed SAT/arithmetic lemmas through the production manager in a temporary database. Add `--model` to permit configured provider calls. It reports proof count, versions, runtime, calls, and available usage data; it is not a comprehensive solver evaluation.
