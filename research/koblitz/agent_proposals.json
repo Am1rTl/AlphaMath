@@ -1,0 +1,52 @@
+[
+  {
+    "name": "original_conjecture",
+    "statementFile": "statement.lean.in",
+    "expectedOutcome": "open",
+    "minimumOpenDepth": 2,
+    "batches": [
+      [
+        {
+          "idea": "Select an admissible witness for a fixed modulus; primality is still required",
+          "tactic": "intro B\nobtain ⟨p, hpB, hpGood, hcop⟩ := h_admissible 2 (by decide) B\nrefine ⟨p, hpB, hpGood, ?_⟩"
+        }
+      ]
+    ]
+  },
+  {
+    "name": "coprime_factorial",
+    "statement": "import MathProject.KoblitzProgress\n\ntheorem Koblitz.Replay.coprime_factorial\n    {a b : ℤ} (h : Koblitz.NoCongruenceObstruction a b) (R B : ℕ) :\n    ∃ p : ℕ, B < p ∧ Koblitz.GoodPrime a b p ∧\n      Nat.Coprime (Koblitz.pointCount a b p) (Nat.factorial (R + 2)) := by",
+    "expectedOutcome": "verified",
+    "batches": [[{"idea": "Apply the independently compiled factorial consequence", "tactic": "exact h.exists_coprime_factorial R B"}]]
+  },
+  {
+    "name": "prime_divisor_cutoff",
+    "statement": "import MathProject.KoblitzProgress\n\ntheorem Koblitz.Replay.prime_divisor_cutoff\n    {n R q : ℕ} (hcop : Nat.Coprime n (Nat.factorial R))\n    (hq : q.Prime) (hqn : q ∣ n) : R < q := by",
+    "expectedOutcome": "verified",
+    "batches": [[{"idea": "Transfer the proved divisor-cutoff lemma", "tactic": "exact Koblitz.prime_gt_of_coprime_factorial hcop hq hqn"}]]
+  },
+  {
+    "name": "large_prime_factors",
+    "statement": "import MathProject.KoblitzProgress\n\ntheorem Koblitz.Replay.large_prime_factors\n    {a b : ℤ} (h : Koblitz.NoCongruenceObstruction a b) (R B : ℕ) :\n    ∃ p : ℕ, B < p ∧ Koblitz.GoodPrime a b p ∧\n      ∀ q : ℕ, q.Prime → q ∣ Koblitz.pointCount a b p → R < q := by",
+    "expectedOutcome": "verified",
+    "batches": [[{"idea": "Transfer the proved finite-cutoff consequence", "tactic": "exact h.exists_large_prime_factors R B"}]]
+  },
+  {
+    "name": "prime_with_size_bound",
+    "statement": "import MathProject.KoblitzProgress\n\ntheorem Koblitz.Replay.prime_with_size_bound\n    {n R : ℕ} (hn : 2 ≤ n) (hcop : Nat.Coprime n (Nat.factorial R))\n    (hbound : n ≤ R ^ 2) : n.Prime := by",
+    "expectedOutcome": "verified",
+    "batches": [[{"idea": "The explicit size bound rules out a composite value", "tactic": "exact Koblitz.prime_of_coprime_factorial_of_le_square hn hcop hbound"}]]
+  },
+  {
+    "name": "prime_squares_avoid_moduli",
+    "statement": "import MathProject.KoblitzProgress\n\ntheorem Koblitz.Replay.prime_squares_avoid_moduli\n    (m B : ℕ) (hm : 2 ≤ m) :\n    ∃ p : ℕ, B < p ∧ p.Prime ∧ Nat.Coprime (p ^ 2) m := by",
+    "expectedOutcome": "verified",
+    "batches": [[{"idea": "A generic sequence can satisfy local avoidance", "tactic": "exact Koblitz.prime_squares_avoid_each_modulus m B hm"}]]
+  },
+  {
+    "name": "prime_squares_not_prime",
+    "statement": "import MathProject.KoblitzProgress\n\ntheorem Koblitz.Replay.prime_squares_not_prime (p : ℕ) : ¬ (p ^ 2).Prime := by",
+    "expectedOutcome": "verified",
+    "batches": [[{"idea": "The generic example has no prime values", "tactic": "exact Koblitz.prime_squares_not_prime p"}]]
+  }
+]
