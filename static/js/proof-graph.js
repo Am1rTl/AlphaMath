@@ -17,6 +17,17 @@ export class ProofGraph {
     this.count = document.getElementById("graph-count");
     this.fit = document.getElementById("graph-fit");
     this.detail = document.getElementById("graph-detail");
+    this.legend = new Map();
+    const key = viewport.closest(".proof-graph-panel").querySelector(".graph-key");
+    key.replaceChildren();
+    for (const [status, [label, color]] of Object.entries(statuses)) {
+      const item = document.createElement("span");
+      item.style.setProperty("--node-color", color);
+      item.textContent = label;
+      if (status === "failed") item.title = "Available continuations for this branch have been exhausted.";
+      key.append(item);
+      this.legend.set(status, item);
+    }
     this.fit.onclick = () => this.setScale(false);
     this.detail.onclick = () => this.setScale(true);
     document.addEventListener("visibilitychange", () => {
@@ -61,6 +72,7 @@ export class ProofGraph {
     this.selected = this.hover = this.cursor = null;
     this.setScale(false);
     this.count.textContent = "";
+    for (const [status, item] of this.legend) item.textContent = statuses[status][0];
   }
 
   setScale(detailed) {
@@ -162,6 +174,9 @@ export class ProofGraph {
   layout() {
     const byId = new Map();
     for (const item of this.records.values()) byId.set(item.id, {...item, children: []});
+    const totals = new Map();
+    for (const point of byId.values()) totals.set(point.status, (totals.get(point.status) || 0) + 1);
+    for (const [status, item] of this.legend) item.textContent = statuses[status][0] + " · " + (totals.get(status) || 0);
     const roots = [];
     for (const point of byId.values()) {
       if (!point.parent) roots.push(point);
@@ -276,7 +291,7 @@ export class ProofGraph {
       ctx.beginPath();
       ctx.moveTo(parent.x, parent.y);
       ctx.bezierCurveTo(mid, parent.y, mid, point.y, point.x, point.y);
-      ctx.strokeStyle = path.has(point.id) ? "#78adf1" : "#405774";
+      ctx.strokeStyle = path.has(point.id) ? "#78adf1" : point.status === "rejected" ? "#b96878" : "#405774";
       ctx.lineWidth = path.has(point.id) ? 2 : 1.4;
       ctx.stroke();
     }
