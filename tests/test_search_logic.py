@@ -247,6 +247,9 @@ class TestAdaptiveBranches(unittest.TestCase):
         node = SearchNode("n", "r", 2, "step", "", "pending", 1, lean_code=header)
         budget = SearchBudget(max_calls=1)
         session = SearchSession("s", header, "running", root_id="r", budget=budget, nodes={"n": node}, lean=Mock())
+        session.report.update(usage=budget.snapshot(), model="test")
+        # Older checkpoints omitted beamWidth. Restoring one still allows all candidates.
+        manager._restore_budget(session)
         full_idea = "Use admissibility for this modulus. " * 7
         manager._generate_tactics = Mock(return_value=[[
             {"idea": full_idea if i == 9 else f"Approach {i}", "tactic": f"step{i}"} for i in range(10)

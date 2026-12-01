@@ -537,7 +537,7 @@ class SearchManager:
             service_tier=session.report.get("serviceTier", ""),
             model=session.report["model"], started=time.monotonic() - usage["elapsedSeconds"],
         )
-        session.beam_width = session.report.get("beamWidth", 3)
+        session.beam_width = session.report.get("beamWidth")
 
     def get_session(self, session_id: str) -> Optional[SearchSession]:
         with self._sessions_lock:
