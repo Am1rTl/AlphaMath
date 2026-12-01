@@ -20,7 +20,7 @@ from openrouter_client import (
 )
 from generation_limits import provider_slots
 from lean_limits import lean_slots
-from research import SearchBudget, active_budget
+from research import BudgetExceeded, SearchBudget, active_budget
 from llm_prompts import formalize_problem_statement
 from search_manager import LEAN_HEADER, SearchManager
 
@@ -209,7 +209,7 @@ def create_session():
             headers = formalize_problem_statement(problem)
         except PermanentProviderError as exc:
             return jsonify({"error": str(exc)}), 422
-        except TransientProviderError as exc:
+        except (BudgetExceeded, TransientProviderError) as exc:
             return jsonify({"error": str(exc)}), 503
         except Exception as exc:
             logger.exception("Statement preview failed")

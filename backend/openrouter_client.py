@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -10,7 +11,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from generation_limits import provider_slots, spare_proposal
-from research import active_budget
+from research import BudgetExceeded, active_budget
 
 
 REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -88,11 +89,28 @@ class OpenRouterClient:
             raise PermanentProviderError("LLM_WIRE_API must be chat_completions or responses")
 
     def _post(self, path, payload, headers, budget):
+        request_limit = 45
+        if budget and path == "/responses":
+            try:
+                request_limit = float(os.getenv("LLM_RESPONSES_TIMEOUT_SECONDS", "180"))
+            except ValueError:
+                request_limit = 0
+            if not math.isfinite(request_limit) or request_limit <= 0:
+                raise PermanentProviderError("LLM_RESPONSES_TIMEOUT_SECONDS must be a positive number")
         try:
-            with provider_slots.slot():
-                timeout = budget.before_model() if budget else 45
+            with provider_slots.slot(timeout=budget.remaining() if budget else None):
+                read_timeout = budget.before_model(request_limit) if budget else request_limit
+                connect_timeout = min(10, read_timeout)
+                timeout = httpx.Timeout(read_timeout, connect=connect_timeout, write=connect_timeout,
+                                        pool=connect_timeout)
                 response = httpx.post(self.base_url.rstrip("/") + path, json=payload,
                                       headers=headers, timeout=timeout)
+        except TimeoutError as exc:
+            raise BudgetExceeded(str(exc)) from exc
+        except httpx.ReadTimeout as exc:
+            raise TransientProviderError(
+                f"Provider read timed out after {read_timeout:g}s (ReadTimeout)"
+            ) from exc
         except httpx.TransportError as exc:
             raise TransientProviderError(f"Provider connection failed ({type(exc).__name__})") from exc
         if response.status_code in TRANSIENT_CODES or response.status_code >= 500:
@@ -182,7 +200,12 @@ class OpenRouterClient:
         if limit < 1:
             raise PermanentProviderError("LLM_MAX_OUTPUT_TOKENS must be positive")
         explicit_limit = kwargs.pop("max_tokens", None)
-        output_tokens = min(limit, explicit_limit if explicit_limit is not None else 2048)
+        # Responses counts reasoning against max_output_tokens. On the highest
+        # efforts, start at the configured ceiling to avoid repeating that work.
+        use_ceiling = (self.wire_api == "responses" and budget
+                       and budget.reasoning_effort in {"xhigh", "max", "ultra"})
+        default_output = limit if use_ceiling else 2048
+        output_tokens = min(limit, explicit_limit if explicit_limit is not None else default_output)
         retries = 0
         while True:
             try:

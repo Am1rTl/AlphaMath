@@ -41,13 +41,48 @@ class TestParallelTactics(unittest.TestCase):
              patch.dict(os.environ, {"OPENROUTER_API_KEY": "test", "LLM_WIRE_API": "responses"}):
             token = active_budget.set(budget)
             try:
-                result = manager._generate_tactics(session, node)
+                result = [item for batch in manager._generate_tactics(session, node) for item in batch]
             finally:
                 active_budget.reset(token)
-        self.assertEqual(result, ["main", "extra", "shared"])
+        self.assertCountEqual(result, ["main", "extra", "shared", "shared"])
         self.assertEqual((budget.calls, budget.tokens, budget.cost_reports), (2, 20, 2))
         self.assertAlmostEqual(budget.cost_usd, 0.2)
         self.assertEqual(slots.active, 0)
+
+    def test_lean_consumes_ready_response_while_slow_proposal_runs(self):
+        manager = SearchManager.__new__(SearchManager)
+        manager._retrieve_hints = Mock(return_value=[])
+        manager.queue = Mock()
+        manager.queue.has_ready_waiter.return_value = False
+        node = SearchNode("n", None, 2, "n", "", "pending", 1, lean_code="theorem t : True := by",
+                          sketch="Try a direct proof", goal_state="⊢ True")
+        budget = SearchBudget(max_calls=2, model="test")
+        lean = Mock()
+        session = SearchSession("s", "Prove True", "running", root_id="n", budget=budget,
+                                nodes={node.id: node}, lean=lean)
+        slow_started = threading.Event()
+        lean_started = threading.Event()
+        def propose(*args, **kwargs):
+            if spare_proposal.get():
+                slow_started.set()
+                if not lean_started.wait(3):
+                    raise AssertionError("Lean waited for a slow response.")
+                return ["late", "early"]
+            if not slow_started.wait(3):
+                raise AssertionError("Model requests did not overlap.")
+            return ["early"]
+
+        def verify(text, timeout):
+            if text.endswith("early"):
+                lean_started.set()
+            return True, "", "⊢ True"
+
+        lean.verify.side_effect = verify
+        with patch("search_manager.provider_slots", GenerationSlots(2)), \
+                patch("search_manager.generate_next_tactic", side_effect=propose):
+            manager._expand_node(session, node)
+        self.assertEqual([session.nodes[key].name for key in node.children], ["early", "late"])
+        self.assertEqual(lean.verify.call_count, 2)
 
     def test_spare_call_yields_to_an_ordinary_waiter(self):
         slots = GenerationSlots(1)

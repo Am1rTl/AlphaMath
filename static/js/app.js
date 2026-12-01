@@ -152,7 +152,15 @@ function displayStatement(problem, kind) {
   byId("statement-code").open = !isKoblitz;
 }
 
+function showRetry(data) {
+  const wait = data?.status === "queued" && data.report?.retryAt;
+  const seconds = wait ? Math.max(0, Math.ceil(wait - Date.now() / 1000)) : 0;
+  const message = wait ? (seconds ? `Automatic retry in ${seconds}s` : "Automatic retry ready") : "";
+  byId("retry-indicator").textContent = [message, wait && data.report.lastRetryReason].filter(Boolean).join(" · ");
+}
+
 function show(data) {
+  showRetry(data);
   if (typeof data.problem === "string" && (!page || input.value !== data.problem)) {
     displayStatement(data.problem, data.problemKind);
   }
@@ -212,6 +220,7 @@ async function refresh() {
     });
     if (ticket !== version) return;
     if (response.status === 304 && page) {
+      showRetry(page);
       tree.tick();
       if (activeStatus(page.status) || page.status === "paused") timer = setTimeout(refresh, 2000);
       return;
@@ -251,6 +260,7 @@ function navigate(id, start = 0) {
 }
 
 function openSession(id) {
+  showRetry(null);
   session = id;
   page = null;
   document.body.dataset.view = "session";

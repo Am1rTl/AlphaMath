@@ -301,3 +301,6 @@ body:has(.sidebar[open]) { overflow: hidden; }
 .request-limit-controls button:disabled { opacity: .48; cursor: default; }
 #request-limit-form small { font-size: .74rem; color: var(--muted); line-height: 1.4; }
 #request-limit-feedback:empty { display: none; }
+
+#retry-indicator { flex-basis: 100%; color: #705222; font: .78rem/1.45 system-ui, sans-serif; }
+#retry-indicator:empty { display: none; }

@@ -17,9 +17,8 @@ DB_PATH = Path(os.getenv("ALPHAMATH_DB", BASE_DIR / "mathag.db"))
 
 from openrouter_client import OpenRouterError, PermanentProviderError, TransientProviderError, default_model
 from research import BudgetExceeded, SearchBudget, active_budget
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
-from itertools import zip_longest
 
 from premise_index import PremiseIndex
 from generation_limits import NoSpareSlot, provider_slots, spare_proposal
@@ -36,8 +35,6 @@ from llm_prompts import (
     repair_llm,
     summarize_llm,
     explain_proof_to_human,
-    generate_proof_plan,
-    select_premises_llm,
 )
 
 GRAPH_PAGE_SIZE = 8
@@ -414,7 +411,7 @@ class SearchManager:
         except Exception as exc:
             print(f"[RAG] Initialization error: {exc}")
 
-    def _retrieve_hints(self, query: str, goal_state: str = "", problem_context: str = "", top_k: int = 3) -> List[Dict[str, str]]:
+    def _retrieve_hints(self, query: str, top_k: int = 3) -> List[Dict[str, str]]:
         if not query:
             return []
         with self._index_lock:
@@ -423,9 +420,7 @@ class SearchManager:
                 self._index_ready = True
             
         # 1. ЭТАП RETRIEVAL (Векторный поиск)
-        # Ищем с запасом (например, топ-20), чтобы захватить неочевидные связи
         initial_candidates = []
-        retrieve_k = 20 
         
         if self.embedding_model and self.embedding_matrix is not None:
             try:
@@ -433,7 +428,7 @@ class SearchManager:
                     [query], convert_to_numpy=True, normalize_embeddings=True
                 )[0]
                 scores = np.dot(self.embedding_matrix, query_vec)
-                top_indices = np.argsort(scores)[::-1][:retrieve_k]
+                top_indices = np.argsort(scores)[::-1][:top_k]
                 
                 for idx in top_indices:
                     # Фильтруем совсем мусор
@@ -447,23 +442,8 @@ class SearchManager:
             with self._index_lock:
                 if self.premise_index is None:
                     self.premise_index = PremiseIndex(self.mathlib_docs)
-            initial_candidates = self.premise_index.search(query, retrieve_k)
+            initial_candidates = self.premise_index.search(query, top_k)
 
-        # 2. ЭТАП PREMISE SELECTION (Умный отбор через LLM)
-        # Если у нас есть кандидаты и контекст (цель), просим LLM выбрать лучших
-        budget = active_budget.get()
-        if initial_candidates and goal_state and (budget is None or budget.calls < budget.max_calls - 1):
-            try:
-                # Передаем задачу и цель, чтобы модель поняла контекст
-                final_hints = select_premises_llm(problem_context, goal_state, initial_candidates)
-                # Если LLM ничего не выбрала (бывает), берем топ-3 по векторам
-                return final_hints[:top_k] if final_hints else initial_candidates[:top_k]
-            except (BudgetExceeded, PermanentProviderError, TransientProviderError):
-                raise
-            except Exception as e:
-                print(f"[RAG] LLM Selection failed: {e}")
-                return initial_candidates[:top_k]
-        
         return initial_candidates[:top_k]
 
     def create_session(self, problem: str, beam_width: Optional[int] = None, budget=None, max_attempts=1) -> SearchSession:
@@ -623,7 +603,7 @@ class SearchManager:
         report.update(attempt=attempt + 1, roundStartNodes=len(session.nodes),
                       reportedCost=0, costReports=0, retryAt=time.time() + max(delay, minimum_delay))
         report["usage"] = dict(previous, elapsedSeconds=0, calls=0, tokens=0, costUSD=0)
-        report.pop("reason", None)
+        report["lastRetryReason"] = report.pop("reason", "No unchecked proof branches remain")
         session.logs.append(_log_entry(f"Queued attempt {attempt + 1} with the saved proof frontier.", "system"))
         # Keep UI/log checkpoint size bounded during unattended searches.
         session.logs[:] = session.logs[-500:]
@@ -634,6 +614,9 @@ class SearchManager:
         token = active_budget.set(session.budget)
         retryable = False
         minimum_delay = 0
+        deferred = set()
+        last_failure = None
+        first_goal = True
         try:
             if session.lean is None and not session.stop_event.is_set():
                 session.lean = LeanServerProcess(self.lean_root)
@@ -646,8 +629,13 @@ class SearchManager:
                     last_save_time = time.time()
 
                 session.budget.remaining()
-                node = self._select_node(session)
+                previous_goal = session.report.get("lastProviderGoal") if first_goal else None
+                node = self._select_node(session, deferred | {previous_goal}) if previous_goal else None
+                node = node or self._select_node(session, deferred)
+                first_goal = False
                 if not node:
+                    if last_failure:
+                        raise last_failure
                     retryable = True
                     break
                 
@@ -657,7 +645,17 @@ class SearchManager:
                     break
 
                 if node.status == "pending":
-                    self._expand_node(session, node)
+                    try:
+                        self._expand_node(session, node)
+                    except TransientProviderError as exc:
+                        session.report["lastProviderGoal"] = node.id
+                        # Provider-mandated backoff applies across the search, not just this goal.
+                        if exc.retry_after:
+                            raise
+                        session.logs.append(_log_entry(f"{exc}; trying another open goal if available.", "warning"))
+                        deferred.add(node.id)
+                        last_failure = exc
+                        continue
                     # Backpropagate initial value (e.g. heuristic score of best child or average)
                     # Use the strongest child evaluation as the expansion reward.
                     if node.children:
@@ -705,16 +703,12 @@ class SearchManager:
                 if requeue:
                     self._start_worker(session)
 
-    def _generate_tactics(self, session: SearchSession, node: SearchNode) -> list:
+    def _generate_tactics(self, session: SearchSession, node: SearchNode):
+        """Yield complete proposal batches as soon as the provider returns them."""
         # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
         # Используем цель как поисковый запрос
         query = node.goal_state.replace('\n', ' ').strip() or node.details
-        retrieved_hints = self._retrieve_hints(
-            query,
-            goal_state=node.goal_state,
-            problem_context=session.problem,
-            top_k=3
-        )
+        retrieved_hints = self._retrieve_hints(query, top_k=3)
 
         if retrieved_hints:
             hint_names = [h.get('name', 'unknown') for h in retrieved_hints]
@@ -727,22 +721,11 @@ class SearchManager:
             if parent:
                 current_plan = parent.sketch
 
-        # Если плана всё еще нет (это значит, мы только что формализовали теорему и это первый шаг доказательства),
-        # давайте сгенерируем его сейчас!
-        if not current_plan and session.budget.calls < session.budget.max_calls - 1:
-            session.logs.append(_log_entry("Generating high-level proof sketch...", "system"))
-            try:
-                current_plan = generate_proof_plan(session.problem, node.lean_code)
-                node.sketch = current_plan # Сохраняем в текущий узел
-                session.logs.append(_log_entry(f"Proof Sketch: {current_plan[:100]}...", "info"))
-            except (BudgetExceeded, PermanentProviderError, TransientProviderError):
-                raise
-            except Exception as e:
-                session.logs.append(_log_entry(f"Sketch generation failed: {e}", "warning"))
-
         if node.tried:
             current_plan = (current_plan or "") + "\nEarlier approaches already tried here: " + "; ".join(node.tried[-12:]) + ". Suggest different tactics."
         def propose(index):
+            if session.pause_requested.is_set() or session.stop_event.is_set():
+                return []
             plan = current_plan or ""
             if index:
                 alternatives = (
@@ -751,6 +734,8 @@ class SearchManager:
                     "Look for a short tactic using automation, simplification or a witness.",
                 )
                 plan += f"\nIndependent proposal {index}: " + alternatives[(index - 1) % len(alternatives)]
+            elif not current_plan:
+                plan = "Outline a promising proof strategy internally, then propose its first concrete Lean steps."
             token = spare_proposal.set(bool(index))
             try:
                 generated = generate_next_tactic(node.goal_state or node.details, node.lean_code,
@@ -765,32 +750,33 @@ class SearchManager:
         if session.beam_width is not None:
             extra = min(extra, session.beam_width - 1)
         if extra <= 0 or self.queue.has_ready_waiter():
-            return propose(0)
+            yield propose(0)
+            return
 
-        # Only the search worker consumes proposals and mutates the tree. Each
-        # producer gets its own context pointing to the same synchronized budget.
-        batches = []
         errors = []
-        with ThreadPoolExecutor(max_workers=extra, thread_name_prefix="tactic") as pool:
-            futures = [pool.submit(copy_context().run, propose, i + 1) for i in range(extra)]
-            try:
-                batches.append(propose(0))
-            except (OpenRouterError, BudgetExceeded) as exc:
-                errors.append(exc)
-            for future in futures:
-                try:
-                    batches.append(future.result())
-                except NoSpareSlot:
-                    continue
-                except (OpenRouterError, BudgetExceeded) as exc:
-                    errors.append(exc)
-        merged = [proposal for row in zip_longest(*batches) for proposal in row if proposal is not None]
-        merged = list(self._proposals(merged).values())
-        if not merged and errors:
-            raise errors[0]
+        usable = False
+        with ThreadPoolExecutor(max_workers=extra + 1, thread_name_prefix="tactic") as pool:
+            in_flight = {pool.submit(copy_context().run, propose, index): index
+                         for index in range(extra + 1)}
+            while in_flight:
+                ready, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                batch = []
+                for future in sorted(ready, key=in_flight.get):
+                    del in_flight[future]
+                    try:
+                        batch.extend(future.result())
+                    except NoSpareSlot:
+                        continue
+                    except (OpenRouterError, BudgetExceeded) as exc:
+                        errors.append(exc)
+                if batch:
+                    usable = True
+                    yield batch
+        if not usable and errors:
+            first = next((error for error in errors if isinstance(error, PermanentProviderError)), errors[0])
+            raise first
         if errors:
             session.logs.append(_log_entry(f"{len(errors)} proposal request(s) failed; using available tactics.", "warning"))
-        return list(merged)
 
     @staticmethod
     def _proposals(candidates):
@@ -912,39 +898,74 @@ class SearchManager:
 
         try:
             if node.proposals:
-                candidates = node.proposals
+                batches = iter((node.proposals,))
             elif local_result:
-                candidates = [local_tactic]
+                batches = iter(([local_tactic],))
             elif is_root_formalization:
                 if LEAN_HEADER.match(node.details) and node.details.rstrip().endswith(":= by"):
-                    candidates = [node.details]
+                    batches = iter(([node.details],))
                 else:
-                    candidates = formalize_problem_statement(node.details)
+                    batches = iter((formalize_problem_statement(node.details),))
             elif session.budget.max_calls == 0:
                 raise BudgetExceeded("Model call limit reached")
             else:
-                candidates = self._generate_tactics(session, node)
+                batches = self._generate_tactics(session, node)
+            created_children = self._consume_proposal_batches(session, node, batches, is_root_formalization, local_result)
         except (BudgetExceeded, PermanentProviderError, TransientProviderError):
             raise
-        except Exception as exc:
+        except OpenRouterError as exc:
+            # One malformed generation should not terminate an unattended search.
             session.logs.append(_log_entry(f"Candidate generation failed: {exc}", "error"))
-            node.status = "failed"
-            return
+            created_children = any(session.nodes[c].status not in {"failed", "rejected", "timed_out"} for c in node.children)
 
-        # 2. Проверка кандидатов
+        if node.proposals or session.stop_event.is_set() or session.pause_requested.is_set():
+            return
+        node.status = "expanded" if created_children else "failed"
+        if not created_children and is_root_formalization:
+            session.logs.append(_log_entry("Lean did not accept a formal statement. See the check diagnostics above.", "error"))
+
+    def _consume_proposal_batches(self, session, node, batches, is_header, local_result):
         created_children = any(session.nodes[c].status not in {"failed", "rejected", "timed_out"} for c in node.children)
-        prepared = {}
-        for tactic, proposal in self._proposals(candidates).items():
-            candidate = tactic if is_root_formalization else self._clean_tactic(tactic)
-            if candidate in node.tried and not (is_root_formalization or local_result):
-                continue
-            if re.search(r"\b(sorry|admit)\b", candidate):
-                session.logs.append(_log_entry("Skipped candidate containing a proof placeholder.", "warning"))
-                continue
-            record = dict(proposal) if isinstance(proposal, dict) else {}
-            record["tactic"] = candidate
-            prepared.setdefault(candidate, record)
-        node.proposals = list(prepared.values())[:session.beam_width]
+        seen = set() if is_header or local_result else set(node.tried)
+        admitted = 0
+        node.proposals = []
+        limit_error = None
+        try:
+            for candidates in batches:
+                if session.stop_event.is_set():
+                    break
+                for tactic, proposal in self._proposals(candidates).items():
+                    if session.beam_width is not None and admitted >= session.beam_width:
+                        break
+                    candidate = tactic if is_header else self._clean_tactic(tactic)
+                    if candidate in seen:
+                        continue
+                    if re.search(r"\b(sorry|admit)\b", candidate):
+                        session.logs.append(_log_entry("Skipped candidate containing a proof placeholder.", "warning"))
+                        continue
+                    record = dict(proposal) if isinstance(proposal, dict) else {}
+                    record["tactic"] = candidate
+                    node.proposals.append(record)
+                    seen.add(candidate)
+                    admitted += 1
+                if limit_error is None:
+                    try:
+                        created_children = self._verify_proposals(session, node, is_header, local_result) or created_children
+                    except BudgetExceeded as exc:
+                        # Keep later provider results for the next attempt as well.
+                        limit_error = exc
+                if session.stop_event.is_set():
+                    break
+        finally:
+            # Do not let running providers outlive this attempt's cost accounting.
+            if hasattr(batches, "close"):
+                batches.close()
+        if limit_error is not None:
+            raise limit_error
+        return created_children
+
+    def _verify_proposals(self, session, node, is_root_formalization, local_result):
+        created_children = False
         verify_timeout = 90.0 if is_root_formalization else 60.0
         for proposal, storage_code, verification_code, initial in self._checked_proposals(
                 session, node, is_root_formalization, local_result):
@@ -1050,33 +1071,28 @@ class SearchManager:
             if not is_root_formalization and not local_result:
                 node.tried.append(candidate)
 
-        if node.proposals:
-            return  # Pause or stop left this node partially checked.
+        return created_children
 
-        # 3. Обновляем статус родителя
-        if created_children:
-            node.status = "expanded"
-        else:
-            node.status = "failed"
-            if is_root_formalization:
-                session.logs.append(_log_entry("Lean did not accept a formal statement. See the check diagnostics above.", "error"))
-
-
-    def _select_node(self, session: SearchSession) -> Optional[SearchNode]:
-        root = session.nodes.get(session.root_id)
-        if not root:
+    def _select_node(self, session: SearchSession, avoided=()) -> Optional[SearchNode]:
+        node = session.nodes.get(session.root_id)
+        if not node:
             return None
-        node = root
+        skipped = set(avoided)
         while node.status == "expanded":
-            children = [session.nodes[cid] for cid in node.children if session.nodes[cid].status not in {"failed", "rejected", "timed_out"}]
+            children = [session.nodes[key] for key in node.children
+                        if session.nodes[key].status not in {"failed", "rejected", "timed_out"}]
+            available = [child for child in children if child.id not in skipped]
+            if available:
+                node = max(available, key=lambda child: (self._uct_value(node, child), child.value))
+                continue
             if children:
-                node = max(children, key=lambda child: (self._uct_value(node, child), child.value))
+                skipped.add(node.id)
             else:
                 node.status = "failed"
-                if node.parent_id is None:
-                    return None
-                node = session.nodes[node.parent_id]
-        return node if node.status in {"pending", "verified"} else None
+            if node.parent_id is None:
+                return None
+            node = session.nodes[node.parent_id]
+        return node if node.id not in skipped and node.status in {"pending", "verified"} else None
 
     def _uct_value(self, parent: SearchNode, child: SearchNode, c: float = 1.4) -> float:
         if child.status in {"failed", "rejected", "timed_out"}:

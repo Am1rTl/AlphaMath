@@ -8,10 +8,57 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from openrouter_client import OpenRouterClient, PermanentProviderError, TransientProviderError
-from research import SearchBudget, active_budget
+from generation_limits import GenerationSlots
+from research import BudgetExceeded, SearchBudget, active_budget
 
 
 class TestResponsesClient(unittest.TestCase):
+    @patch.dict(os.environ, {"LLM_WIRE_API": "responses", "LLM_RESPONSES_TIMEOUT_SECONDS": "180"})
+    @patch("openrouter_client.httpx.post")
+    def test_long_responses_preserve_preview_and_attempt_deadlines(self, post):
+        post.return_value = httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]})
+        for seconds, lower, upper in [(300, 180, 180), (70, 69, 70), (45, 44, 45)]:
+            with self.subTest(seconds=seconds):
+                budget = SearchBudget(max_seconds=seconds, max_calls=1, reasoning_effort="xhigh")
+                token = active_budget.set(budget)
+                try:
+                    self.assertEqual(OpenRouterClient(api_key="test").chat([]), "ok")
+                finally:
+                    active_budget.reset(token)
+                timeout = post.call_args.kwargs["timeout"]
+                self.assertGreaterEqual(timeout.read, lower)
+                self.assertLessEqual(timeout.read, upper)
+                self.assertEqual(timeout.connect, 10)
+                self.assertEqual(budget.calls, 1)
+
+    @patch.dict(os.environ, {"LLM_WIRE_API": "responses", "LLM_RESPONSES_TIMEOUT_SECONDS": "120"})
+    @patch("openrouter_client.httpx.post", side_effect=httpx.ReadTimeout("private provider details"))
+    def test_read_timeout_reports_its_limit_without_provider_details(self, post):
+        token = active_budget.set(SearchBudget(max_calls=1))
+        try:
+            with self.assertRaisesRegex(TransientProviderError, r"^Provider read timed out after 120s"):
+                OpenRouterClient(api_key="test").chat([])
+        finally:
+            active_budget.reset(token)
+        post.assert_called_once()
+
+    @patch.dict(os.environ, {"LLM_WIRE_API": "responses"})
+    @patch("openrouter_client.httpx.post")
+    def test_waiting_for_provider_slot_respects_round_budget(self, post):
+        slots = GenerationSlots()
+        budget = SearchBudget(max_calls=1, max_seconds=0.02)
+        with slots.slot(), patch("openrouter_client.provider_slots", slots):
+            token = active_budget.set(budget)
+            try:
+                with self.assertRaises(BudgetExceeded):
+                    OpenRouterClient(api_key="test").chat([])
+            finally:
+                active_budget.reset(token)
+            self.assertEqual(len(slots.waiting), 0)
+        self.assertEqual(budget.calls, 0)
+        post.assert_not_called()
+
     @patch.dict(os.environ, {"LLM_WIRE_API": "responses"})
     @patch("openrouter_client.httpx.post")
     def test_json_output_and_usage(self, post):
@@ -61,6 +108,23 @@ class TestResponsesClient(unittest.TestCase):
             self.assertEqual(post.call_args.kwargs["json"]["max_output_tokens"], 128)
         finally:
             active_budget.reset(token)
+
+    @patch.dict(os.environ, {"LLM_WIRE_API": "responses"})
+    @patch("openrouter_client.httpx.post")
+    def test_long_reasoning_sends_full_token_budget_unless_explicitly_capped(self, post):
+        post.return_value = httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]})
+        for effort in ("xhigh", "max", "ultra"):
+            with self.subTest(effort=effort):
+                token = active_budget.set(SearchBudget(max_output_tokens=8192, reasoning_effort=effort))
+                try:
+                    client = OpenRouterClient(api_key="test")
+                    self.assertEqual(client.chat([]), "ok")
+                    self.assertEqual(post.call_args.kwargs["json"]["max_output_tokens"], 8192)
+                    self.assertEqual(client.chat([], max_tokens=1024), "ok")
+                    self.assertEqual(post.call_args.kwargs["json"]["max_output_tokens"], 1024)
+                finally:
+                    active_budget.reset(token)
 
     def test_long_proof_is_attached_verbatim(self):
         from llm_prompts import explain_proof_to_human

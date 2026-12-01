@@ -68,7 +68,7 @@ class SearchQueueTests(unittest.TestCase):
 
         def tactics(session, node):
             seen.append(list(node.tried))
-            return ["bad_tactic"] if len(seen) == 1 else ["trivial"]
+            return [["bad_tactic"]] if len(seen) == 1 else [["trivial"]]
 
         self.lean.verify.side_effect = verify
         self.lean.audit.return_value = (True, "no axioms")

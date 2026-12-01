@@ -35,7 +35,7 @@ class GenerationSlots:
             return 0 if self.waiting else max(0, self.limit - self.active - 1)
 
     @contextmanager
-    def slot(self):
+    def slot(self, timeout=None):
         with self.condition:
             if spare_proposal.get():
                 if self.waiting or self.active >= self.limit:
@@ -44,7 +44,10 @@ class GenerationSlots:
                 ticket = object()
                 self.waiting.append(ticket)
                 try:
-                    self.condition.wait_for(lambda: self.waiting[0] is ticket and self.active < self.limit)
+                    if not self.condition.wait_for(
+                        lambda: self.waiting[0] is ticket and self.active < self.limit, timeout
+                    ):
+                        raise TimeoutError("Timed out waiting for a model request slot")
                 finally:
                     self.waiting.remove(ticket)
                     self.condition.notify_all()

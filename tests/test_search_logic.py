@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from research import BudgetExceeded, SearchBudget
+from openrouter_client import TransientProviderError
 from search_manager import SearchManager, SearchNode, SearchSession
 
 
@@ -161,6 +162,27 @@ class TestSearchLogic(unittest.TestCase):
         self.assertEqual(self.session.report["reason"], "Node limit reached")
         self.session.lean.verify.assert_not_called()
 
+    def test_provider_timeout_uses_another_open_goal_in_the_same_attempt(self):
+        self.root.status = "expanded"
+        for name in ("slow", "ready"):
+            self.session.nodes[name] = SearchNode(
+                name, "root", 2, name, "", "pending", 1,
+                lean_code="theorem t : True := by", goal_state="⊢ True")
+            self.root.children.append(name)
+        seen = []
+
+        def expand(session, node):
+            seen.append(node.id)
+            if node.id == "slow":
+                raise TransientProviderError("Provider read timed out")
+            session.stop_event.set()
+
+        with patch.object(self.manager, "_expand_node", side_effect=expand):
+            self.manager._search_loop(self.session)
+        self.assertEqual(seen, ["slow", "ready"])
+        self.assertEqual(self.session.nodes["slow"].status, "pending")
+        self.assertEqual(self.session.report["lastProviderGoal"], "slow")
+
     def test_exhausted_subtree(self):
         self.root.status = "expanded"
         for name, parent, status in [("a", "root", "expanded"), ("b", "a", "failed"),
@@ -204,9 +226,9 @@ class TestAdaptiveBranches(unittest.TestCase):
         budget = SearchBudget(max_calls=1)
         session = SearchSession("s", header, "running", root_id="r", budget=budget, nodes={"n": node}, lean=Mock())
         full_idea = "Use admissibility for this modulus. " * 7
-        manager._generate_tactics = Mock(return_value=[
+        manager._generate_tactics = Mock(return_value=[[
             {"idea": full_idea if i == 9 else f"Approach {i}", "tactic": f"step{i}"} for i in range(10)
-        ] + ["step1"])
+        ] + ["step1"]])
         session.lean.verify.side_effect = lambda text, timeout: (
             (False, "unknown tactic", "") if text.endswith("step9") else (True, "", "⊢ True"))
         manager._expand_node(session, node)
@@ -225,7 +247,7 @@ class TestLeanDiagnostics(unittest.TestCase):
                                lean_code="theorem t (h : True) : True := by", goal_state="⊢ True")
         self.session = SearchSession("s", "", "running", root_id="n", nodes={"n": self.node},
                                      lean=Mock(), budget=SearchBudget(max_calls=1))
-        self.manager._generate_tactics = Mock(return_value=["simplify", "exact?"])
+        self.manager._generate_tactics = Mock(return_value=[["simplify", "exact?"]])
 
     def test_slow_check_retried_once_other_proposals_still_run(self):
         self.session.lean.verify.side_effect = lambda text, timeout: (
@@ -258,7 +280,7 @@ class TestLeanDiagnostics(unittest.TestCase):
         both = threading.Barrier(2)
         second_done = threading.Event()
         self.session.budget.max_nodes = 3  # Root plus two siblings in this round.
-        self.manager._generate_tactics.return_value = ["slow", "fast", "later"]
+        self.manager._generate_tactics.return_value = [["slow", "fast", "later"]]
         def verify(text, timeout):
             both.wait(timeout=3)
             if text.endswith("slow"):
