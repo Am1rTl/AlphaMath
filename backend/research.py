@@ -32,8 +32,10 @@ class SearchBudget:
             raise BudgetExceeded("Session time limit reached")
         return seconds
 
-    def before_model(self, request_limit=45):
+    def before_model(self, request_limit=45, *, minimum_time=0):
         timeout = min(request_limit, self.remaining())
+        if timeout < minimum_time:
+            raise BudgetExceeded(f"Only {timeout:.0f}s left in this attempt; deferring model requests (need {minimum_time:.0f}s)")
         with self._counter_lock:
             if self.calls >= self.max_calls:
                 raise BudgetExceeded("Model call limit reached")

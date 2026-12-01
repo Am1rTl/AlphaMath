@@ -10,6 +10,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from generation_limits import GenerationSlots, NoSpareSlot, spare_proposal
+from lean_limits import LeanSlots
 from openrouter_client import ProviderReadTimeout, TransientProviderError
 from research import BudgetExceeded, SearchBudget, active_budget
 from search_manager import SearchManager, SearchNode, SearchSession
@@ -171,6 +172,42 @@ class TestParallelTactics(unittest.TestCase):
             manager._search_loop(session)
         session.lean.verify.assert_called_once()
         self.assertEqual(opened.proposals, [{"tactic": "open_step"}])
+
+    def test_lean_checks_candidates_from_distinct_goals_at_once(self):
+        manager = SearchManager.__new__(SearchManager)
+        manager.logger = None
+        manager._save_session_to_db = Mock()
+        manager._retrieve_hints = Mock(return_value=[])
+        manager.queue = Mock()
+        manager.queue.has_ready_waiter.return_value = False
+        root = SearchNode("root", None, 0, "root", "", "expanded", 1, children=["a", "b"])
+        nodes = [SearchNode(name, "root", 2, name, "", "pending", 1,
+                            lean_code="theorem t : True := by", goal_state=name) for name in root.children]
+        budget = SearchBudget(max_calls=2, max_nodes=5)
+        session = SearchSession("s", "", "running", root_id="root",
+                                nodes={node.id: node for node in [root, *nodes]}, budget=budget, lean=Mock())
+        slots = GenerationSlots(2)
+        provider_overlap = threading.Barrier(2)
+        check_overlap = threading.Barrier(2)
+
+        def propose(goal, *args, **kwargs):
+            with slots.slot():
+                active_budget.get().before_model()
+                provider_overlap.wait(timeout=3)
+                return ["step_" + goal]
+
+        def verify(text, timeout):
+            check_overlap.wait(timeout=3)
+            return True, "", "⊢ True"
+
+        session.lean.verify.side_effect = verify
+        with patch("search_manager.provider_slots", slots), \
+                patch("search_manager.lean_slots", LeanSlots(2)), \
+                patch("search_manager.generate_next_tactic", side_effect=propose):
+            manager._search_loop(session)
+        self.assertEqual(len(session.nodes), 5)
+        self.assertEqual(session.report.get("reason"), "Node limit reached")
+        self.assertEqual([session.nodes[node.children[0]].name for node in nodes], ["step_a", "step_b"])
 
     def test_spare_call_yields_to_an_ordinary_waiter(self):
         slots = GenerationSlots(1)

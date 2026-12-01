@@ -92,7 +92,7 @@ class OpenRouterClient:
         if self.wire_api not in {"responses", "chat_completions"}:
             raise PermanentProviderError("LLM_WIRE_API must be chat_completions or responses")
 
-    def _post(self, path, payload, headers, budget):
+    def _post(self, path, payload, headers, budget, *, tactic_request=False):
         request_limit = 45
         if budget and path == "/responses":
             try:
@@ -101,9 +101,13 @@ class OpenRouterClient:
                 request_limit = 0
             if not math.isfinite(request_limit) or request_limit <= 0:
                 raise PermanentProviderError("LLM_RESPONSES_TIMEOUT_SECONDS must be a positive number")
+        minimum_time = 0
+        if budget and path == "/responses" and tactic_request:
+            expected_time = 70 if budget.reasoning_effort in {"high", "xhigh", "max", "ultra"} else 45
+            minimum_time = min(expected_time, request_limit, budget.max_seconds / 2)
         try:
             with provider_slots.slot(timeout=budget.remaining() if budget else None):
-                read_timeout = budget.before_model(request_limit) if budget else request_limit
+                read_timeout = budget.before_model(request_limit, minimum_time=minimum_time) if budget else request_limit
                 connect_timeout = min(10, read_timeout)
                 timeout = httpx.Timeout(read_timeout, connect=connect_timeout, write=connect_timeout,
                                         pool=connect_timeout)
@@ -142,7 +146,7 @@ class OpenRouterClient:
             pass
         raise TransientProviderError("Provider returned an invalid JSON response")
 
-    def _request(self, messages, max_tokens, **kwargs):
+    def _request(self, messages, max_tokens, *, tactic_request=False, **kwargs):
         budget = active_budget.get()
         is_responses = self.wire_api == "responses"
         headers = {"Authorization": "Bearer " + self.api_key}
@@ -166,7 +170,7 @@ class OpenRouterClient:
         else:
             payload.update(messages=messages, max_tokens=max_tokens)
             path = "/chat/completions"
-        result = self._post(path, {**payload, **extra}, headers, budget)
+        result = self._post(path, {**payload, **extra}, headers, budget, tactic_request=tactic_request)
         usage = result.get("usage") or {}
         if budget and isinstance(usage, dict):
             budget.record_usage(usage.get("total_tokens") or 0, usage.get("cost"))
@@ -213,7 +217,7 @@ class OpenRouterClient:
         retries = 0
         while True:
             try:
-                return self._request(messages, max_tokens=output_tokens, **kwargs)
+                return self._request(messages, max_tokens=output_tokens, tactic_request=not retry_read_timeout, **kwargs)
             except OutputLimitReached:
                 if spare_proposal.get() or explicit_limit is not None or output_tokens >= limit or (budget and not budget.calls_left()):
                     raise

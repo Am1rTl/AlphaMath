@@ -159,11 +159,34 @@ function showRetry(data) {
   byId("retry-indicator").textContent = [message, wait && data.report.lastRetryReason].filter(Boolean).join(" · ");
 }
 
+function showResources(data) {
+  const resources = data?.resources;
+  const search = resources?.search;
+  const usage = data?.report?.usage;
+  const hasCallCounts = Number.isInteger(usage?.calls) && Number.isInteger(usage?.callsLimit);
+  byId("search-resources").textContent = resources ?
+    `Server-wide · Lean ${resources.lean.active}/${resources.lean.limit} · Model ${resources.model.active}/${resources.model.limit}` : "";
+  byId("search-jobs").textContent = search ?
+    `This search · Lean queued ${search.readyLean} · Lean in flight ${search.checksInFlight} · Model in flight ${search.modelInFlight}` : "";
+  byId("search-call-budget").textContent = hasCallCounts ?
+    `Model calls this attempt ${usage.calls}/${usage.callsLimit}` : "";
+
+  let detail = "";
+  if (data?.status === "running") {
+    if (search?.readyLean && resources.lean.active >= resources.lean.limit) {
+      detail = "Queued Lean checks are waiting for an available slot.";
+    } else if (search && !search.readyLean && !search.checksInFlight && search.modelInFlight) {
+      detail = "Lean is waiting for candidates from the model.";
+    } else if (hasCallCounts && usage.calls >= usage.callsLimit) {
+      detail = "Model call budget reached for this attempt.";
+    }
+  }
+  byId("search-resource-detail").textContent = detail;
+}
+
 function show(data) {
   showRetry(data);
-  const resources = data.resources;
-  const activity = resources ? `Server-wide · Lean ${resources.lean.active}/${resources.lean.limit} · Model ${resources.model.active}/${resources.model.limit}` : "";
-  byId("search-resources").textContent = activity;
+  showResources(data);
   if (typeof data.problem === "string" && (!page || input.value !== data.problem)) {
     displayStatement(data.problem, data.problemKind);
   }
@@ -177,7 +200,7 @@ function show(data) {
   applyModel.hidden = pauseTask.hidden = byId("stop-task").hidden = !editable;
   pauseTask.disabled = controlling || data.status === "pausing";
   pauseTask.textContent = data.status === "paused" ? "Resume" :
-    data.status === "pausing" ? "Pausing after current node…" : "Pause";
+    data.status === "pausing" ? "Pausing…" : "Pause";
   applyModel.disabled = controlling || !modelInput.value.trim() || !generationOptionsChanged(data.report);
 
   tree.pageSize = data.pageSize;
@@ -264,7 +287,7 @@ function navigate(id, start = 0) {
 
 function openSession(id) {
   showRetry(null);
-  byId("search-resources").textContent = "";
+  showResources(null);
   session = id;
   page = null;
   document.body.dataset.view = "session";

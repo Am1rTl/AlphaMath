@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -58,6 +59,19 @@ class TestResponsesClient(unittest.TestCase):
         self.assertNotIn("retry_read_timeout", post.call_args.kwargs["json"])
         self.assertEqual(post.call_args.kwargs["json"]["reasoning"], {"effort": "xhigh"})
         sleep.assert_not_called()
+
+    @patch.dict(os.environ, {"LLM_WIRE_API": "responses", "LLM_RESPONSES_TIMEOUT_SECONDS": "180"})
+    @patch("openrouter_client.httpx.post")
+    def test_late_tactic_request_is_deferred_before_spending_a_call(self, post):
+        budget = SearchBudget(max_calls=2, max_seconds=300, reasoning_effort="high", started=time.monotonic() - 275)
+        token = active_budget.set(budget)
+        try:
+            with self.assertRaisesRegex(BudgetExceeded, "deferring model requests"):
+                OpenRouterClient(api_key="test").chat([], retry_read_timeout=False)
+        finally:
+            active_budget.reset(token)
+        self.assertEqual(budget.calls, 0)
+        post.assert_not_called()
 
     @patch("openrouter_client.time.sleep")
     @patch("openrouter_client.httpx.post")

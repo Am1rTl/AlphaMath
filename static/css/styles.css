@@ -305,5 +305,6 @@ body:has(.sidebar[open]) { overflow: hidden; }
 #retry-indicator { flex-basis: 100%; color: #705222; font: .78rem/1.45 system-ui, sans-serif; }
 #retry-indicator:empty { display: none; }
 
-#search-resources { flex-basis: 100%; color: var(--muted); }
-#search-resources:empty { display: none; }
+.resource-row { flex-basis: 100%; color: var(--muted); }
+.resource-row:empty { display: none; }
+#search-resource-detail { font: .78rem/1.45 system-ui, sans-serif; }

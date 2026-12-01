@@ -123,6 +123,7 @@ class SearchSession:
     nodes: Dict[str, SearchNode] = field(default_factory=dict)
     root_id: str = ""
     overview_ids: list = field(default_factory=list, init=False, repr=False)
+    activity: Optional[dict] = field(default=None, init=False, repr=False)
     final_answer: str = ""
     lean: Optional[LeanServerProcess] = None
     beam_width: Optional[int] = None
@@ -646,6 +647,8 @@ class SearchManager:
                 session.budget.remaining()
                 if checkpointed:
                     node = checkpointed.popleft()
+                    if node.status != "pending" or not node.proposals:
+                        continue
                 else:
                     previous_goal = session.report.get("lastProviderGoal") if first_goal else None
                     node = self._select_node(session, deferred | {previous_goal}) if previous_goal else None
@@ -736,107 +739,186 @@ class SearchManager:
         return node if self._needs_tactics(node) else None
 
     def _expand_frontier(self, session, first, deferred, last_failure):
-        """Fill spare requests with distinct goals and commit returned tactics on this worker."""
+        """Schedule model calls and Lean checks independently, committing on one thread."""
         saved_first = bool(first.proposals)
         if not saved_first and not self._needs_tactics(first):
             return False, last_failure
-        if session.budget.calls_left() < (1 if saved_first else 2):
+        if not saved_first and session.budget.calls_left() < 2:
             return False, last_failure
-        if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
+        if self._node_capacity(session) <= 0:
             return False, last_failure
-        if not provider_slots.extra_capacity(reserve_primary=not saved_first) or self.queue.has_ready_waiter():
+        spare = provider_slots.extra_capacity(reserve_primary=not saved_first)
+        second = self._find_tactic_goal(session, deferred | {first.id}) if spare and not self.queue.has_ready_waiter() else None
+        saved_nodes = [node for node in session.nodes.values()
+                       if node.status == "pending" and node.proposals and node.lean_code]
+        if saved_first and (not first.lean_code or (not second and len(saved_nodes) < 2)):
             return False, last_failure
-        second = self._find_tactic_goal(session, deferred | {first.id})
-        if second is None:
+        if not saved_first and not second:
             return False, last_failure
-
-        pending = {}
-        declined = set()
-        blocking_error = None
-        last_save = time.monotonic()
-        with ThreadPoolExecutor(max_workers=MAX_PROVIDER_CONCURRENCY, thread_name_prefix="frontier") as pool:
-            def submit(node, spare):
-                future = pool.submit(copy_context().run, self._request_tactics, session, node, 0, spare)
-                pending[future] = node
-
-            def refill(excluded=()):
-                if blocking_error or session.status != "running" or self.queue.has_ready_waiter():
-                    return
-                if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
-                    return
-                capacity = min(provider_slots.extra_capacity(reserve_primary=False),
-                               provider_slots.snapshot()["limit"] - len(pending), session.budget.calls_left())
-                avoid = deferred | declined | {node.id for node in pending.values()} | set(excluded)
-                for _ in range(capacity):
-                    node = self._find_tactic_goal(session, avoid)
-                    if node is None:
-                        break
-                    submit(node, True)
-                    avoid.add(node.id)
-
-            if saved_first:
-                submit(second, True)
-                refill({first.id})
-                try:
-                    self._expand_node(session, first)
-                except BudgetExceeded as exc:
-                    blocking_error = exc
-                else:
-                    self._reward_expansion(session, first)
+        saved = deque()
+        if saved_first:
+            saved_nodes.remove(first)
+            saved_nodes.insert(0, first)
+        for node in saved_nodes:
+            node.proposals = self._prepare_proposals(
+                node.proposals, set(node.tried), False, session.beam_width, session.logs)
+            if node.proposals:
+                saved.append(node)
             else:
-                submit(first, False)
-                submit(second, True)
-            while pending:
-                if not any(future.done() for future in pending):
-                    refill()
-                ready, _ = wait(pending, timeout=2, return_when=FIRST_COMPLETED)
-                ready_batches = []
-                for future in [future for future in pending if future in ready]:
-                    node = pending.pop(future)
-                    try:
-                        result = future.result()
-                    except NoSpareSlot:
-                        declined.add(node.id)
-                        continue
-                    except TransientProviderError as exc:
-                        session.report["lastProviderGoal"] = node.id
-                        if exc.retry_after:
-                            if not isinstance(blocking_error, PermanentProviderError) and exc.retry_after > getattr(blocking_error, "retry_after", 0):
-                                blocking_error = exc
+                self._finish_frontier_node(session, node)
+
+        models = {}
+        checks = {}
+        declined = set()
+        blocked_model = None
+        blocked_lean = None
+        last_save = time.monotonic()
+        try:
+            with ThreadPoolExecutor(max_workers=MAX_PROVIDER_CONCURRENCY, thread_name_prefix="frontier") as provider_pool, \
+                    ThreadPoolExecutor(max_workers=lean_slots.capacity, thread_name_prefix="verify") as lean_pool:
+                def submit_model(node, spare):
+                    future = provider_pool.submit(copy_context().run, self._request_tactics, session, node, 0, spare)
+                    models[future] = node
+
+                def refill_models():
+                    if blocked_model or blocked_lean or session.status != "running" or self.queue.has_ready_waiter():
+                        return
+                    if self._node_capacity(session) <= len(checks):
+                        return
+                    capacity = min(provider_slots.extra_capacity(reserve_primary=False),
+                                   provider_slots.snapshot()["limit"] - len(models), session.budget.calls_left())
+                    avoid = deferred | declined | {node.id for node in models.values()}
+                    for _ in range(capacity):
+                        node = self._find_tactic_goal(session, avoid)
+                        if node is None:
+                            break
+                        submit_model(node, True)
+                        avoid.add(node.id)
+
+                if second:
+                    if not saved_first:
+                        submit_model(first, False)
+                    submit_model(second, True)
+
+                while models or checks or saved:
+                    running = session.status == "running" and not session.stop_event.is_set()
+                    if running and not blocked_lean:
+                        try:
+                            session.budget.remaining()
+                        except BudgetExceeded as exc:
+                            blocked_lean = exc
+                    for future in [job for job in checks if job.done()]:
+                        node = checks.pop(future)
+                        if session.stop_event.is_set():
+                            continue
+                        try:
+                            checked = future.result()
+                            if self._requeue_lean_timeout(session, checked):
+                                saved.append(node)
+                                continue
+                            self._commit_lean_check(session, node, *checked)
+                        except BudgetExceeded as exc:
+                            blocked_lean = exc
                         else:
-                            deferred.add(node.id)
-                            last_failure = exc
-                            session.logs.append(_log_entry(f"{exc}; trying another open goal if available.", "warning"))
-                        continue
-                    except PermanentProviderError as exc:
-                        blocking_error = exc
-                        continue
-                    except BudgetExceeded as exc:
-                        blocking_error = blocking_error or exc
-                        continue
-                    except OpenRouterError as exc:
-                        session.logs.append(_log_entry(f"Candidate generation failed: {exc}", "error"))
-                        result = []
-                    ready_batches.append((node, result))
+                            if node.proposals:
+                                saved.append(node)
+                            else:
+                                self._finish_frontier_node(session, node)
 
-                # Freed request slots can run independent goals during Lean checks.
-                refill(node.id for node, _ in ready_batches)
-                for node, result in ready_batches:
-                    if session.stop_event.is_set():
+                    for future in [job for job in models if job.done()]:
+                        node = models.pop(future)
+                        try:
+                            candidates = future.result()
+                        except NoSpareSlot:
+                            declined.add(node.id)
+                            continue
+                        except TransientProviderError as exc:
+                            session.report["lastProviderGoal"] = node.id
+                            if exc.retry_after:
+                                if not isinstance(blocked_model, PermanentProviderError) and exc.retry_after > getattr(blocked_model, "retry_after", 0):
+                                    blocked_model = exc
+                            else:
+                                deferred.add(node.id)
+                                last_failure = exc
+                                session.logs.append(_log_entry(f"{exc}; trying another open goal if available.", "warning"))
+                            continue
+                        except PermanentProviderError as exc:
+                            blocked_model = exc
+                            continue
+                        except BudgetExceeded as exc:
+                            blocked_model = blocked_model or exc
+                            continue
+                        except OpenRouterError as exc:
+                            session.logs.append(_log_entry(f"Candidate generation failed: {exc}", "error"))
+                            candidates = []
+                        if session.stop_event.is_set():
+                            continue
+                        node.proposals.extend(self._prepare_proposals(
+                            candidates, set(node.tried), False, session.beam_width, session.logs))
+                        if node.proposals:
+                            saved.append(node)
+                        elif session.status == "running":
+                            self._finish_frontier_node(session, node)
+
+                    if session.status == "running" and not session.stop_event.is_set() and not blocked_lean:
+                        refill_models()
+                        available = min(lean_slots.limit, self._node_capacity(session)) - len(checks)
+                        for _ in range(min(len(saved), available)):
+                            node = saved.popleft()
+                            checks[lean_pool.submit(self._initial_lean_check, session, node, node.proposals[0])] = node
+                    self._record_search_activity(session, models, checks, saved)
+                    if time.monotonic() - last_save >= 2:
+                        self._save_session_to_db(session)
+                        last_save = time.monotonic()
+                    if not models and not checks:
                         break
-                    try:
-                        self._expand_node(session, node, model_batch=result)
-                    except BudgetExceeded as exc:
-                        blocking_error = blocking_error or exc
-                    else:
-                        self._reward_expansion(session, node)
-                if time.monotonic() - last_save >= 2:
-                    self._save_session_to_db(session)
-                    last_save = time.monotonic()
+                    wait((*models, *checks), timeout=1, return_when=FIRST_COMPLETED)
+        finally:
+            session.activity = None
 
-        if blocking_error and not session.stop_event.is_set():
-            raise blocking_error
+        if not session.stop_event.is_set():
+            if isinstance(blocked_model, PermanentProviderError) or getattr(blocked_model, "retry_after", 0):
+                raise blocked_model
+            if blocked_lean:
+                raise blocked_lean
+            if saved and self._node_capacity(session) <= 0:
+                raise BudgetExceeded("Node limit reached")
+            if blocked_model:
+                raise blocked_model
         return True, last_failure
+
+    @staticmethod
+    def _requeue_lean_timeout(session, checked):
+        proposal, _, _, (result, duration) = checked
+        if result[0] or result[1] != LEAN_TIMEOUT:
+            return False
+        retries = proposal.setdefault("_leanRetries", [])
+        if "check" in retries:
+            return False
+        retries.append("check")
+        session.logs.append(_log_entry(f"Lean check timed out after {duration:.1f}s; retry scheduled.", "warning"))
+        remaining = session.budget.remaining()
+        limit = session.report.get("maxAttempts", 1)
+        if remaining < min(60, session.budget.max_seconds) and (not limit or session.report.get("attempt", 1) < limit):
+            raise BudgetExceeded("Deferring Lean retry to the next attempt")
+        return True
+
+    @staticmethod
+    def _node_capacity(session):
+        return session.budget.max_nodes - (len(session.nodes) - session.report.get("roundStartNodes", 0))
+
+    def _finish_frontier_node(self, session, node):
+        if session.stop_event.is_set() or session.pause_requested.is_set():
+            return
+        node.status = "expanded" if any(session.nodes[key].status not in {"failed", "rejected", "timed_out"}
+                                        for key in node.children) else "failed"
+        self._reward_expansion(session, node)
+
+    @staticmethod
+    def _record_search_activity(session, models, checks, saved):
+        queued = sum(len(node.proposals) for node in saved)
+        queued += sum(max(0, len(node.proposals) - 1) for node in checks.values())
+        session.activity = {"modelInFlight": len(models), "checksInFlight": len(checks), "readyLean": queued}
 
     def _tactic_request_context(self, session, node):
         # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
@@ -996,21 +1078,24 @@ class SearchManager:
             raise BudgetExceeded("Deferring Lean retry to the next attempt")
         return check(min(limit, remaining))
 
+    @staticmethod
+    def _initial_lean_check(session, node, proposal, is_header=False, local_result=None):
+        limit = 90.0 if is_header else 60.0
+        tactic = proposal["tactic"]
+        if is_header:
+            source = tactic if tactic.startswith("import ") else f"import Mathlib\n\n{tactic}"
+            check_source = source + "\n  skip"
+        else:
+            indented = "\n".join("  " + line for line in tactic.splitlines())
+            check_source = source = f"{node.lean_code}\n{indented}"
+        duration = min(limit, session.budget.remaining())
+        result = local_result or session.lean.verify(check_source, timeout=duration)
+        return proposal, source, check_source, (result, duration)
+
     def _checked_proposals(self, session, node, is_header, local_result):
         """Refill free Lean slots while retaining proposal order for commits."""
-        limit = 90.0 if is_header else 60.0
-
         def verify(proposal):
-            tactic = proposal["tactic"]
-            if is_header:
-                source = tactic if tactic.startswith("import ") else f"import Mathlib\n\n{tactic}"
-                check_source = source + "\n  skip"
-            else:
-                indented = "\n".join("  " + line for line in tactic.splitlines())
-                check_source = source = f"{node.lean_code}\n{indented}"
-            duration = min(limit, session.budget.remaining())
-            result = local_result or session.lean.verify(check_source, timeout=duration)
-            return proposal, source, check_source, (result, duration)
+            return self._initial_lean_check(session, node, proposal, is_header, local_result)
 
         while node.proposals and not (session.pause_requested.is_set() or session.stop_event.is_set()):
             used = len(session.nodes) - session.report.get("roundStartNodes", 0)
@@ -1087,6 +1172,23 @@ class SearchManager:
         if not created_children and is_root_formalization:
             session.logs.append(_log_entry("Lean did not accept a formal statement. See the check diagnostics above.", "error"))
 
+    def _prepare_proposals(self, candidates, seen, is_header, limit, logs):
+        records = []
+        for tactic, proposal in self._proposals(candidates).items():
+            if limit is not None and len(records) >= limit:
+                break
+            candidate = tactic if is_header else self._clean_tactic(tactic)
+            if candidate in seen:
+                continue
+            if re.search(r"\b(sorry|admit)\b", candidate):
+                logs.append(_log_entry("Skipped candidate containing a proof placeholder.", "warning"))
+                continue
+            record = dict(proposal) if isinstance(proposal, dict) else {}
+            record["tactic"] = candidate
+            records.append(record)
+            seen.add(candidate)
+        return records
+
     def _consume_proposal_batches(self, session, node, batches, is_header, local_result):
         created_children = any(session.nodes[c].status not in {"failed", "rejected", "timed_out"} for c in node.children)
         seen = set() if is_header or local_result else set(node.tried)
@@ -1097,20 +1199,10 @@ class SearchManager:
             for candidates in batches:
                 if session.stop_event.is_set():
                     break
-                for tactic, proposal in self._proposals(candidates).items():
-                    if session.beam_width is not None and admitted >= session.beam_width:
-                        break
-                    candidate = tactic if is_header else self._clean_tactic(tactic)
-                    if candidate in seen:
-                        continue
-                    if re.search(r"\b(sorry|admit)\b", candidate):
-                        session.logs.append(_log_entry("Skipped candidate containing a proof placeholder.", "warning"))
-                        continue
-                    record = dict(proposal) if isinstance(proposal, dict) else {}
-                    record["tactic"] = candidate
-                    node.proposals.append(record)
-                    seen.add(candidate)
-                    admitted += 1
+                remaining = None if session.beam_width is None else session.beam_width - admitted
+                records = self._prepare_proposals(candidates, seen, is_header, remaining, session.logs)
+                node.proposals.extend(records)
+                admitted += len(records)
                 if limit_error is None:
                     try:
                         created_children = self._verify_proposals(session, node, is_header, local_result) or created_children
@@ -1129,112 +1221,120 @@ class SearchManager:
 
     def _verify_proposals(self, session, node, is_root_formalization, local_result):
         created_children = False
-        verify_timeout = 90.0 if is_root_formalization else 60.0
         for proposal, storage_code, verification_code, initial in self._checked_proposals(
                 session, node, is_root_formalization, local_result):
+            created_children = self._commit_lean_check(
+                session, node, proposal, storage_code, verification_code, initial,
+                is_root_formalization, local_result) or created_children
             if session.stop_event.is_set():
-                return
-            candidate = proposal["tactic"]
-            idea = proposal.get("idea")
-            label = idea.strip() if isinstance(idea, str) and idea.strip() else candidate
-            success, msg, new_goal_state = self._check_with_retry(
-                session, node, "check", verify_timeout,
-                lambda timeout: session.lean.verify(verification_code, timeout=timeout), initial)
-            if session.stop_event.is_set():
-                return
-
-            if success and is_root_formalization and not new_goal_state.strip():
-                node.proposals.pop(0)
-                session.logs.append(_log_entry("Header produced no open proof goal.", "warning"))
-                continue
-
-            if success:
-                
-                is_complete = not new_goal_state.strip()
-                if is_complete:
-                    ancestor = node
-                    while ancestor.parent_id != session.root_id:
-                        ancestor = session.nodes[ancestor.parent_id]
-                    audited, report = self._check_with_retry(session, node, "audit", 90.0,
-                            lambda timeout: session.lean.audit(storage_code, ancestor.lean_code, timeout))
-                    if not audited:
-                        node.proposals.pop(0)
-                        node.tried.append(candidate)
-                        if report == LEAN_TIMEOUT:
-                            leaf = SearchNode(id=_node_id(), parent_id=node.id, depth=node.depth + 1,
-                                              name=label, details="Proof audit timed out on retry.",
-                                              status="timed_out", probability=0, lean_code=storage_code)
-                            session.nodes[leaf.id] = leaf
-                            node.children.append(leaf.id)
-                        session.logs.append(_log_entry(f"Axiom audit: {report}", "warning"))
-                        continue
-                    session.report.update(statement=ancestor.lean_code, axioms=report)
-                child_status = "verified" if is_complete else "pending"
-                
-                score = _goal_progress(node.goal_state, new_goal_state)
-
-                display_name = "Formal statement" if is_root_formalization else label
-
-                child = SearchNode(
-                    id=_node_id(),
-                    parent_id=node.id,
-                    depth=node.depth + 1,
-                    name=display_name,
-                    details=new_goal_state if not is_complete else "Q.E.D.",
-                    status=child_status,
-                    probability=node.probability * (0.95 if is_root_formalization else 0.9), 
-                    lean_code=storage_code,  # Сохраняем код БЕЗ skip
-                    goal_state=new_goal_state,
-                    value=score,
-                    sketch=node.sketch
-                )
-                created_children = True
-                session.nodes[child.id] = child
-                node.children.append(child.id)
-                
-                step_type = "Formalization" if is_root_formalization else "Tactic"
-                session.logs.append(_log_entry(f"   -> {step_type} OK: {display_name[:180]}", "info"))
-                
-                if is_complete:
-                    session.report["proofNode"] = child.id
-                    node.status = "expanded"
-                    session.logs.append(_log_entry(f"Verified proof path found!", "success"))
-                    session.logs.append(_log_entry(f"Generating human-readable explanation...", "system"))
-                    
-                    # [NEW] Генерируем красивый ответ с объяснением
-                    try:
-                        # Передаем исходную задачу (session.problem) и код (child.lean_code)
-                        final_text = explain_proof_to_human(session.problem, child.lean_code)
-                        session.final_answer = final_text
-                    except Exception as e:
-                        # Если вдруг сломалось, отдаем хотя бы код
-                        if self.logger:
-                            self.logger.error(f"Explanation failed: {e}")
-                        session.final_answer = child.lean_code
-                    
-                    if session.status == "stopped":
-                        return
-                    # Мгновенная остановка
-                    session.status = "completed"
-                    session.stop_event.set()
-                    return
-            else:
-                # [FIX] Логируем конкретную ошибку от Lean, чтобы видеть причину в UI
-                if not is_root_formalization:
-                    rejected = SearchNode(id=_node_id(), parent_id=node.id, depth=node.depth + 1,
-                                          name=label, details=msg, status="timed_out" if msg == LEAN_TIMEOUT else "rejected", probability=0,
-                                          lean_code=storage_code)
-                    session.nodes[rejected.id] = rejected
-                    node.children.append(rejected.id)
-                error_preview = msg.replace('\n', ' ')[:200]
-                message = "Lean retry timed out" if msg == LEAN_TIMEOUT else f"Lean rejected step: {error_preview}"
-                session.logs.append(_log_entry(f"{message} · {label[:80]}", "warning"))
-
-            node.proposals.pop(0)
-            if not is_root_formalization and not local_result:
-                node.tried.append(candidate)
-
+                break
         return created_children
+
+    def _commit_lean_check(self, session, node, proposal, storage_code, verification_code, initial,
+                           is_root_formalization=False, local_result=None):
+        verify_timeout = 90.0 if is_root_formalization else 60.0
+        if session.stop_event.is_set():
+            return False
+        candidate = proposal["tactic"]
+        idea = proposal.get("idea")
+        label = idea.strip() if isinstance(idea, str) and idea.strip() else candidate
+        success, msg, new_goal_state = self._check_with_retry(
+            session, node, "check", verify_timeout,
+            lambda timeout: session.lean.verify(verification_code, timeout=timeout), initial)
+        if session.stop_event.is_set():
+            return False
+
+        if success and is_root_formalization and not new_goal_state.strip():
+            node.proposals.pop(0)
+            session.logs.append(_log_entry("Header produced no open proof goal.", "warning"))
+            return False
+
+        if success:
+
+            is_complete = not new_goal_state.strip()
+            if is_complete:
+                ancestor = node
+                while ancestor.parent_id != session.root_id:
+                    ancestor = session.nodes[ancestor.parent_id]
+                audited, report = self._check_with_retry(session, node, "audit", 90.0,
+                        lambda timeout: session.lean.audit(storage_code, ancestor.lean_code, timeout))
+                if not audited:
+                    node.proposals.pop(0)
+                    node.tried.append(candidate)
+                    if report == LEAN_TIMEOUT:
+                        leaf = SearchNode(id=_node_id(), parent_id=node.id, depth=node.depth + 1,
+                                          name=label, details="Proof audit timed out on retry.",
+                                          status="timed_out", probability=0, lean_code=storage_code)
+                        session.nodes[leaf.id] = leaf
+                        node.children.append(leaf.id)
+                    session.logs.append(_log_entry(f"Axiom audit: {report}", "warning"))
+                    return False
+                session.report.update(statement=ancestor.lean_code, axioms=report)
+            child_status = "verified" if is_complete else "pending"
+
+            score = _goal_progress(node.goal_state, new_goal_state)
+
+            display_name = "Formal statement" if is_root_formalization else label
+
+            child = SearchNode(
+                id=_node_id(),
+                parent_id=node.id,
+                depth=node.depth + 1,
+                name=display_name,
+                details=new_goal_state if not is_complete else "Q.E.D.",
+                status=child_status,
+                probability=node.probability * (0.95 if is_root_formalization else 0.9),
+                lean_code=storage_code,  # Сохраняем код БЕЗ skip
+                goal_state=new_goal_state,
+                value=score,
+                sketch=node.sketch
+            )
+            session.nodes[child.id] = child
+            node.children.append(child.id)
+
+            step_type = "Formalization" if is_root_formalization else "Tactic"
+            session.logs.append(_log_entry(f"   -> {step_type} OK: {display_name[:180]}", "info"))
+
+            if is_complete:
+                session.report["proofNode"] = child.id
+                node.status = "expanded"
+                session.logs.append(_log_entry(f"Verified proof path found!", "success"))
+                session.logs.append(_log_entry(f"Generating human-readable explanation...", "system"))
+
+                # [NEW] Генерируем красивый ответ с объяснением
+                try:
+                    # Передаем исходную задачу (session.problem) и код (child.lean_code)
+                    final_text = explain_proof_to_human(session.problem, child.lean_code)
+                    session.final_answer = final_text
+                except Exception as e:
+                    # Если вдруг сломалось, отдаем хотя бы код
+                    if self.logger:
+                        self.logger.error(f"Explanation failed: {e}")
+                    session.final_answer = child.lean_code
+
+                if session.status == "stopped":
+                    return False
+                # Мгновенная остановка
+                session.status = "completed"
+                session.stop_event.set()
+                return True
+        else:
+            # [FIX] Логируем конкретную ошибку от Lean, чтобы видеть причину в UI
+            if not is_root_formalization:
+                rejected = SearchNode(id=_node_id(), parent_id=node.id, depth=node.depth + 1,
+                                      name=label, details=msg, status="timed_out" if msg == LEAN_TIMEOUT else "rejected", probability=0,
+                                      lean_code=storage_code)
+                session.nodes[rejected.id] = rejected
+                node.children.append(rejected.id)
+            error_preview = msg.replace('\n', ' ')[:200]
+            message = "Lean retry timed out" if msg == LEAN_TIMEOUT else f"Lean rejected step: {error_preview}"
+            session.logs.append(_log_entry(f"{message} · {label[:80]}", "warning"))
+
+        node.proposals.pop(0)
+        if not is_root_formalization and not local_result:
+            node.tried.append(candidate)
+        return success
+
 
     def _select_node(self, session: SearchSession, avoided=()) -> Optional[SearchNode]:
         node = session.nodes.get(session.root_id)
