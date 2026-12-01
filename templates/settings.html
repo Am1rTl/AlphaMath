@@ -20,11 +20,20 @@
       </div>
     </section>
     <form id="settings-form">
-      <section aria-labelledby="generation-heading">
-        <h2 id="generation-heading">Parallel generation</h2>
-        <p>Changes apply to queued searches and model requests immediately.</p>
-        <label for="maxConcurrent">Concurrent generations</label>
-        <input type="number" id="maxConcurrent" name="maxConcurrent" min="1" max="64" required value="{{ settings.maxConcurrent }}">
+      <section aria-labelledby="concurrency-heading">
+        <h2 id="concurrency-heading">Concurrency</h2>
+        <p>Changes apply immediately. Running checks can finish when you lower the limit.</p>
+        <div class="limits">
+          <div>
+            <label for="maxConcurrent">Concurrent generations</label>
+            <input type="number" id="maxConcurrent" name="maxConcurrent" min="1" max="64" required value="{{ settings.maxConcurrent }}">
+          </div>
+          <div>
+            <label for="maxConcurrentLean">Concurrent Lean checks</label>
+            <input type="number" id="maxConcurrentLean" name="maxConcurrentLean" min="0" max="{{ lean.capacity }}" required value="{{ settings.maxConcurrentLean }}" aria-describedby="lean-concurrency-help">
+            <p id="lean-concurrency-help">Use 0 for automatic sizing ({{ lean.capacity }} on this server).</p>
+          </div>
+        </div>
       </section>
       <section aria-labelledby="limits-heading">
         <h2 id="limits-heading">Limits for new searches</h2>

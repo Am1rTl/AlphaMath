@@ -267,6 +267,8 @@ def graph_page(session_id):
         return jsonify({"error": "Invalid graph node or offset"}), 400
     if page is None:
         return jsonify({"error": "Session not found"}), 404
+    if "report" in page and page["status"] in {"running", "queued", "pausing"}:
+        page["resources"] = {"lean": lean_slots.snapshot(), "model": provider_slots.snapshot()}
     if page.get("problem") == KOBLITZ_TARGET:
         page["problemKind"] = "koblitz-t1"
     response = jsonify(page)

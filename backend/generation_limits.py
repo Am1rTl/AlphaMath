@@ -29,10 +29,9 @@ class GenerationSlots:
         with self.condition:
             return {"active": self.active, "limit": self.limit}
 
-    def extra_capacity(self):
+    def extra_capacity(self, *, reserve_primary=True):
         with self.condition:
-            # Leave one admission for the primary proposal.
-            return 0 if self.waiting else max(0, self.limit - self.active - 1)
+            return 0 if self.waiting else max(0, self.limit - self.active - int(reserve_primary))
 
     @contextmanager
     def slot(self, timeout=None):

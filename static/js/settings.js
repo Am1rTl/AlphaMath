@@ -2,10 +2,16 @@ const form = document.getElementById("settings-form");
 const feedback = document.getElementById("settings-feedback");
 const counts = document.getElementById("queue-counts");
 const resources = document.getElementById("resource-counts");
+const leanLimit = document.getElementById("maxConcurrentLean");
+const leanHelp = document.getElementById("lean-concurrency-help");
 
 function showActivity(data) {
   counts.textContent = `${data.queue.running} running · ${data.queue.queued} queued`;
   resources.textContent = `Lean checks ${data.lean.active} / ${data.lean.limit} · Peak ${data.lean.peak} · Model requests ${data.provider.active} / ${data.provider.limit}`;
+  if (Number(leanLimit.max) !== data.lean.capacity) {
+    leanLimit.max = data.lean.capacity;
+    leanHelp.textContent = `Use 0 for automatic sizing (${data.lean.capacity} on this server).`;
+  }
 }
 
 let refreshing = false;

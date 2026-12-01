@@ -87,6 +87,56 @@ class TestParallelTactics(unittest.TestCase):
         self.assertEqual([session.nodes[key].name for key in node.children], ["early", "late"])
         self.assertEqual(lean.verify.call_count, 2)
 
+    def test_independent_goals_refill_while_lean_runs_and_checkpoint_remaining_candidates(self):
+        manager = SearchManager.__new__(SearchManager)
+        manager._retrieve_hints = Mock(return_value=[])
+        manager._save_session_to_db = Mock()
+        manager.queue = Mock()
+        manager.queue.has_ready_waiter.return_value = False
+        root = SearchNode("root", None, 0, "root", "", "expanded", 1)
+        nodes = {root.id: root}
+        for name in ("slow", "fast", "next"):
+            nodes[name] = SearchNode(name, root.id, 2, name, "", "pending", 1,
+                                     lean_code="theorem t : True := by", goal_state=name)
+            root.children.append(name)
+        session = SearchSession("s", "Prove True", "running", root_id=root.id, nodes=nodes,
+                                budget=SearchBudget(max_calls=3, max_nodes=5), beam_width=1, lean=Mock())
+        slots = GenerationSlots(2)
+        slow_started = threading.Event()
+        lean_started = threading.Event()
+        next_started = threading.Event()
+
+        def propose(goal, *args, **kwargs):
+            with slots.slot(timeout=2):
+                active_budget.get().before_model()
+                if goal == "slow":
+                    slow_started.set()
+                    self.assertTrue(lean_started.wait(3))
+                elif goal == "fast":
+                    self.assertTrue(slow_started.wait(3))
+                else:
+                    next_started.set()
+                return [goal, "above fixed width"]
+
+        def verify(text, timeout):
+            self.assertTrue(text.endswith("fast"))
+            self.assertTrue(next_started.wait(3))
+            lean_started.set()
+            return True, "", "⊢ True"
+
+        session.lean.verify.side_effect = verify
+        with patch("search_manager.provider_slots", slots), \
+                patch("search_manager.generate_next_tactic", side_effect=propose) as request:
+            manager._search_loop(session)
+        self.assertEqual(session.status, "stopped")
+        self.assertEqual(session.report["reason"], "Node limit reached")
+        self.assertEqual(session.budget.calls, 3)
+        self.assertCountEqual([call.args[0] for call in request.call_args_list], ["slow", "fast", "next"])
+        session.lean.verify.assert_called_once()
+        for goal in ("slow", "next"):
+            self.assertEqual(nodes[goal].status, "pending")
+            self.assertEqual(nodes[goal].proposals, [{"tactic": goal}])
+
     def test_spare_call_yields_to_an_ordinary_waiter(self):
         slots = GenerationSlots(1)
         with ThreadPoolExecutor(max_workers=1) as pool, slots.slot():

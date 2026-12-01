@@ -1,4 +1,5 @@
 import os
+from collections import deque
 from contextlib import closing
 import threading
 import time
@@ -22,7 +23,7 @@ from contextvars import copy_context
 
 from premise_index import PremiseIndex
 from generation_limits import NoSpareSlot, provider_slots, spare_proposal
-from search_queue import SearchQueue, SearchSettings
+from search_queue import MAX_PROVIDER_CONCURRENCY, SearchQueue, SearchSettings
 from lean_server import LEAN_TIMEOUT, LeanServerProcess
 from lean_limits import lean_slots
 from llm_prompts import (
@@ -42,6 +43,11 @@ OVERVIEW_PAGE_SIZE = 128
 MAX_REPAIR_ATTEMPTS = 2
 LEAN_HEADER = re.compile(r"(?:import [\w.]+[ \t]*\n\s*)*(?:theorem|lemma|example)\s")
 DECLARATION_NAME = re.compile(r"^\s*(?:theorem|lemma)\s+([^\s(:{\[]+)", re.MULTILINE)
+ALTERNATIVE_TACTIC_PROMPTS = (
+    "Explore a structural argument, introducing or splitting hypotheses when useful.",
+    "Explore rewriting or applying a relevant library lemma.",
+    "Look for a short tactic using automation, simplification or a witness.",
+)
 
 
 
@@ -146,6 +152,7 @@ class SearchManager:
         self.settings = self._read_settings()
         self.queue = SearchQueue(self.settings.maxConcurrent, self._run_queued)
         provider_slots.resize(self.settings.maxConcurrent)
+        lean_slots.resize(self.settings.maxConcurrentLean)
         self._index_lock = threading.Lock()
         self._index_ready = False
 
@@ -184,16 +191,23 @@ class SearchManager:
         with closing(sqlite3.connect(DB_PATH)) as conn:
             row = conn.execute("SELECT config FROM search_settings WHERE id=1").fetchone()
         defaults = SearchSettings(maxOutputTokens=int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "8192")))
-        return SearchSettings.updated(defaults, json.loads(row[0]) if row else {})
+        changes = json.loads(row[0]) if row else {}
+        # A saved setting can outlive a change in the host or cgroup resources.
+        if isinstance(changes, dict):
+            saved_limit = changes.get("maxConcurrentLean")
+            if type(saved_limit) is int and saved_limit > lean_slots.capacity:
+                changes["maxConcurrentLean"] = lean_slots.capacity
+        return SearchSettings.updated(defaults, changes, lean_capacity=lean_slots.capacity)
 
     def update_settings(self, changes):
         with self._sessions_lock:
-            updated = SearchSettings.updated(self.settings, changes)
+            updated = SearchSettings.updated(self.settings, changes, lean_capacity=lean_slots.capacity)
             with closing(sqlite3.connect(DB_PATH)) as conn:
                 conn.execute("INSERT OR REPLACE INTO search_settings VALUES(1,?)", (json.dumps(asdict(updated)),))
                 conn.commit()
             self.settings = updated
             provider_slots.resize(updated.maxConcurrent)
+            lean_slots.resize(updated.maxConcurrentLean)
             self.queue.resize(updated.maxConcurrent)
         return asdict(updated)
 
@@ -617,6 +631,7 @@ class SearchManager:
         deferred = set()
         last_failure = None
         first_goal = True
+        checkpointed = deque(node for node in session.nodes.values() if node.status == "pending" and node.proposals)
         try:
             if session.lean is None and not session.stop_event.is_set():
                 session.lean = LeanServerProcess(self.lean_root)
@@ -629,10 +644,13 @@ class SearchManager:
                     last_save_time = time.time()
 
                 session.budget.remaining()
-                previous_goal = session.report.get("lastProviderGoal") if first_goal else None
-                node = self._select_node(session, deferred | {previous_goal}) if previous_goal else None
-                node = node or self._select_node(session, deferred)
-                first_goal = False
+                if checkpointed:
+                    node = checkpointed.popleft()
+                else:
+                    previous_goal = session.report.get("lastProviderGoal") if first_goal else None
+                    node = self._select_node(session, deferred | {previous_goal}) if previous_goal else None
+                    node = node or self._select_node(session, deferred)
+                    first_goal = False
                 if not node:
                     if last_failure:
                         raise last_failure
@@ -645,6 +663,9 @@ class SearchManager:
                     break
 
                 if node.status == "pending":
+                    handled, last_failure = self._expand_frontier(session, node, deferred, last_failure)
+                    if handled:
+                        continue
                     try:
                         self._expand_node(session, node)
                     except TransientProviderError as exc:
@@ -656,13 +677,7 @@ class SearchManager:
                         deferred.add(node.id)
                         last_failure = exc
                         continue
-                    # Backpropagate initial value (e.g. heuristic score of best child or average)
-                    # Use the strongest child evaluation as the expansion reward.
-                    if node.children:
-                        best_child_val = max(session.nodes[c].value for c in node.children)
-                        self._backpropagate(session, node.id, best_child_val)
-                    else:
-                        self._backpropagate(session, node.id, 0.0)
+                    self._reward_expansion(session, node)
 
         except BudgetExceeded as exc:
             retryable = True
@@ -703,8 +718,114 @@ class SearchManager:
                 if requeue:
                     self._start_worker(session)
 
-    def _generate_tactics(self, session: SearchSession, node: SearchNode):
-        """Yield complete proposal batches as soon as the provider returns them."""
+    def _reward_expansion(self, session, node):
+        value = max((session.nodes[c].value for c in node.children), default=0.0)
+        self._backpropagate(session, node.id, value)
+
+    @staticmethod
+    def _needs_tactics(node):
+        return (node is not None and node.status == "pending" and node.depth > 1
+                and bool(node.lean_code.strip()) and not node.proposals)
+
+    def _find_tactic_goal(self, session, excluded):
+        excluded = set(excluded)
+        node = self._select_node(session, excluded)
+        while node and node.status == "pending" and not self._needs_tactics(node):
+            excluded.add(node.id)
+            node = self._select_node(session, excluded)
+        return node if self._needs_tactics(node) else None
+
+    def _expand_frontier(self, session, first, deferred, last_failure):
+        """Fill spare requests with distinct goals and commit returned tactics on this worker."""
+        if not self._needs_tactics(first) or session.budget.calls_left() < 2:
+            return False, last_failure
+        if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
+            return False, last_failure
+        if not provider_slots.extra_capacity() or self.queue.has_ready_waiter():
+            return False, last_failure
+        second = self._find_tactic_goal(session, deferred | {first.id})
+        if second is None:
+            return False, last_failure
+
+        pending = {}
+        declined = set()
+        blocking_error = None
+        last_save = time.monotonic()
+        with ThreadPoolExecutor(max_workers=MAX_PROVIDER_CONCURRENCY, thread_name_prefix="frontier") as pool:
+            def submit(node, spare):
+                future = pool.submit(copy_context().run, self._request_tactics, session, node, 0, spare)
+                pending[future] = node
+
+            def refill(excluded=()):
+                if blocking_error or session.status != "running" or self.queue.has_ready_waiter():
+                    return
+                if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
+                    return
+                capacity = min(provider_slots.extra_capacity(reserve_primary=False),
+                               provider_slots.snapshot()["limit"] - len(pending), session.budget.calls_left())
+                avoid = deferred | declined | {node.id for node in pending.values()} | set(excluded)
+                for _ in range(capacity):
+                    node = self._find_tactic_goal(session, avoid)
+                    if node is None:
+                        break
+                    submit(node, True)
+                    avoid.add(node.id)
+
+            submit(first, False)
+            submit(second, True)
+            while pending:
+                if not any(future.done() for future in pending):
+                    refill()
+                ready, _ = wait(pending, timeout=2, return_when=FIRST_COMPLETED)
+                ready_batches = []
+                for future in [future for future in pending if future in ready]:
+                    node = pending.pop(future)
+                    try:
+                        result = future.result()
+                    except NoSpareSlot:
+                        declined.add(node.id)
+                        continue
+                    except TransientProviderError as exc:
+                        session.report["lastProviderGoal"] = node.id
+                        if exc.retry_after:
+                            if not isinstance(blocking_error, PermanentProviderError) and exc.retry_after > getattr(blocking_error, "retry_after", 0):
+                                blocking_error = exc
+                        else:
+                            deferred.add(node.id)
+                            last_failure = exc
+                            session.logs.append(_log_entry(f"{exc}; trying another open goal if available.", "warning"))
+                        continue
+                    except PermanentProviderError as exc:
+                        blocking_error = exc
+                        continue
+                    except BudgetExceeded as exc:
+                        blocking_error = blocking_error or exc
+                        continue
+                    except OpenRouterError as exc:
+                        session.logs.append(_log_entry(f"Candidate generation failed: {exc}", "error"))
+                        result = []
+                    ready_batches.append((node, result))
+
+                # Freed request slots can run independent goals during Lean checks.
+                refill(node.id for node, _ in ready_batches)
+                for node, result in ready_batches:
+                    if session.stop_event.is_set():
+                        break
+                    try:
+                        self._expand_node(session, node, model_batch=result)
+                    except BudgetExceeded as exc:
+                        blocking_error = blocking_error or exc
+                    else:
+                        self._reward_expansion(session, node)
+                if time.monotonic() - last_save >= 2:
+                    self._save_session_to_db(session)
+                    last_save = time.monotonic()
+
+        if blocking_error and not session.stop_event.is_set():
+            raise blocking_error
+        return True, last_failure
+
+    def _tactic_request_context(self, session, node):
         # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
         # Используем цель как поисковый запрос
         query = node.goal_state.replace('\n', ' ').strip() or node.details
@@ -723,31 +844,38 @@ class SearchManager:
 
         if node.tried:
             current_plan = (current_plan or "") + "\nEarlier approaches already tried here: " + "; ".join(node.tried[-12:]) + ". Suggest different tactics."
-        def propose(index):
-            if session.pause_requested.is_set() or session.stop_event.is_set():
-                return []
-            plan = current_plan or ""
-            if index:
-                alternatives = (
-                    "Explore a structural argument, introducing or splitting hypotheses when useful.",
-                    "Explore rewriting or applying a relevant library lemma.",
-                    "Look for a short tactic using automation, simplification or a witness.",
-                )
-                plan += f"\nIndependent proposal {index}: " + alternatives[(index - 1) % len(alternatives)]
-            elif not current_plan:
-                plan = "Outline a promising proof strategy internally, then propose its first concrete Lean steps."
-            token = spare_proposal.set(bool(index))
-            try:
-                routing_id = f"alphamath-{session.id}-{session.report.get('attempt', 1)}-{node.id}-{index}"
-                generated = generate_next_tactic(node.goal_state or node.details, node.lean_code,
-                                                 hints=retrieved_hints, plan=plan, routing_id=routing_id)
-                # Retry bookkeeping belongs to the verifier, not the model response.
-                return [{key: item[key] for key in ("idea", "tactic") if key in item}
-                        if isinstance(item, dict) else item for item in generated]
-            finally:
-                spare_proposal.reset(token)
+        return retrieved_hints, current_plan
 
-        extra = min(provider_slots.extra_capacity(), session.budget.calls_left() - 1)
+    def _request_tactics(self, session, node, index, spare, request_context=None):
+        if session.pause_requested.is_set() or session.stop_event.is_set():
+            return []
+        retrieved_hints, current_plan = request_context or self._tactic_request_context(session, node)
+        plan = current_plan or ""
+        if index:
+            plan += f"\nIndependent proposal {index}: " + ALTERNATIVE_TACTIC_PROMPTS[index - 1]
+        elif not current_plan:
+            plan = "Outline a promising proof strategy internally, then propose its first concrete Lean steps."
+        token = spare_proposal.set(spare)
+        try:
+            routing_id = f"alphamath-{session.id}-{session.report.get('attempt', 1)}-{node.id}-{index}"
+            generated = generate_next_tactic(node.goal_state or node.details, node.lean_code,
+                                             hints=retrieved_hints, plan=plan, routing_id=routing_id)
+            # Retry bookkeeping belongs to the verifier, not the model response.
+            return [{key: item[key] for key in ("idea", "tactic") if key in item}
+                    if isinstance(item, dict) else item for item in generated]
+        finally:
+            spare_proposal.reset(token)
+
+    def _generate_tactics(self, session: SearchSession, node: SearchNode):
+        """Yield complete proposal batches as soon as the provider returns them."""
+        request_context = self._tactic_request_context(session, node)
+
+        def propose(index):
+            return self._request_tactics(session, node, index, bool(index), request_context)
+
+        # A single open goal can use the three distinct alternative prompts. Leave
+        # the remaining call budget available for any new goals these tactics open.
+        extra = min(len(ALTERNATIVE_TACTIC_PROMPTS), provider_slots.extra_capacity(), session.budget.calls_left() - 1)
         if session.beam_width is not None:
             extra = min(extra, session.beam_width - 1)
         if extra <= 0 or self.queue.has_ready_waiter():
@@ -856,7 +984,7 @@ class SearchManager:
         return check(min(limit, remaining))
 
     def _checked_proposals(self, session, node, is_header, local_result):
-        """Check bounded groups in parallel; the search worker consumes them in model order."""
+        """Refill free Lean slots while retaining proposal order for commits."""
         limit = 90.0 if is_header else 60.0
 
         def verify(proposal):
@@ -876,19 +1004,34 @@ class SearchManager:
             available = session.budget.max_nodes - used
             if available <= 0:
                 raise BudgetExceeded("Node limit reached")
-            batch = node.proposals[:min(lean_slots.limit, available)]
-            if len(batch) == 1:
+            batch = node.proposals[:available]
+            if len(batch) == 1 or lean_slots.limit == 1:
                 yield verify(batch[0])
-            else:
-                with ThreadPoolExecutor(max_workers=len(batch)) as workers:
-                    yield from workers.map(verify, batch)
+                continue
+            with ThreadPoolExecutor(max_workers=min(lean_slots.capacity, len(batch))) as workers:
+                in_flight = {}
+                finished = {}
+                submitted = committed = 0
+                while True:
+                    while (submitted < len(batch) and len(in_flight) < lean_slots.limit
+                           and not session.pause_requested.is_set() and not session.stop_event.is_set()):
+                        in_flight[workers.submit(verify, batch[submitted])] = submitted
+                        submitted += 1
+                    while committed in finished:
+                        yield finished.pop(committed).result()
+                        committed += 1
+                    if not in_flight:
+                        break
+                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        finished[in_flight.pop(future)] = future
 
-    def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
+    def _expand_node(self, session: SearchSession, node: SearchNode, *, model_batch=None) -> None:
         session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))
         
         context_code = node.lean_code
 
-        if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
+        if model_batch is None and len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
             raise BudgetExceeded("Node limit reached")
 
         # 1. Генерация: Если кода нет, создаем заголовок теоремы. Иначе - тактики.
@@ -902,7 +1045,9 @@ class SearchManager:
                 local_result = result
 
         try:
-            if node.proposals:
+            if model_batch is not None:
+                batches = iter((model_batch,))
+            elif node.proposals:
                 batches = iter((node.proposals,))
             elif local_result:
                 batches = iter(([local_tactic],))

@@ -5,6 +5,9 @@ import threading
 import time
 
 
+MAX_PROVIDER_CONCURRENCY = 64
+
+
 @dataclass(frozen=True)
 class SearchSettings:
     maxConcurrent: int = 1
@@ -13,16 +16,18 @@ class SearchSettings:
     maxNodes: int = 128
     maxSeconds: int = 300
     maxAttempts: int = 0
+    maxConcurrentLean: int = 0
 
     @classmethod
-    def updated(cls, old, changes):
+    def updated(cls, old, changes, *, lean_capacity):
         fields = asdict(old)
         if not isinstance(changes, dict) or set(changes) - fields.keys():
             raise ValueError("Unknown search setting")
         fields.update(changes)
         for key, value in fields.items():
-            minimum = {"maxNodes": 3, "maxAttempts": 0}.get(key, 1)
-            maximum = {"maxConcurrent": 64, "maxCalls": 100000, "maxOutputTokens": 1000000, "maxNodes": 100000,
+            minimum = {"maxNodes": 3, "maxAttempts": 0, "maxConcurrentLean": 0}.get(key, 1)
+            maximum = {"maxConcurrent": MAX_PROVIDER_CONCURRENCY, "maxConcurrentLean": lean_capacity,
+                       "maxCalls": 100000, "maxOutputTokens": 1000000, "maxNodes": 100000,
                        "maxSeconds": 604800, "maxAttempts": 100000}[key]
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")

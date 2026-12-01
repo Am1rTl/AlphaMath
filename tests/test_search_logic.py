@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from research import BudgetExceeded, SearchBudget
 from openrouter_client import TransientProviderError
+from lean_limits import LeanSlots
 from search_manager import SearchManager, SearchNode, SearchSession
 
 
@@ -275,7 +276,7 @@ class TestLeanDiagnostics(unittest.TestCase):
         self.assertEqual(len(self.node.children), 2)
         self.manager._generate_tactics.assert_called_once()
 
-    @patch("search_manager.lean_slots.limit", 3)
+    @patch("search_manager.lean_slots", LeanSlots(3))
     def test_sibling_checks_overlap_and_preserve_budget_and_order(self):
         both = threading.Barrier(2)
         second_done = threading.Event()
@@ -294,6 +295,23 @@ class TestLeanDiagnostics(unittest.TestCase):
         self.assertEqual(self.session.lean.verify.call_count, 2)
         self.assertEqual([self.session.nodes[c].name for c in self.node.children], ["slow", "fast"])
         self.assertEqual([p["tactic"] for p in self.node.proposals], ["later"])
+
+    @patch("search_manager.lean_slots", LeanSlots(2))
+    def test_free_lean_slot_is_reused_before_slow_sibling_finishes(self):
+        later_started = threading.Event()
+        self.manager._generate_tactics.return_value = [["slow", "fast", "later"]]
+
+        def verify(text, timeout):
+            if text.endswith("slow"):
+                self.assertTrue(later_started.wait(3))
+            if text.endswith("later"):
+                later_started.set()
+            return True, "", "⊢ True"
+
+        self.session.lean.verify.side_effect = verify
+        self.manager._expand_node(self.session, self.node)
+        self.assertEqual([self.session.nodes[key].name for key in self.node.children],
+                         ["slow", "fast", "later"])
 
     def test_legacy_recovery_is_idempotent(self):
         syntax = "have hav\u200b\u200boid := h"

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from generation_limits import GenerationSlots
+from lean_limits import LeanSlots
 from openrouter_client import PermanentProviderError
 from research import SearchBudget
 from search_manager import SearchManager
@@ -103,6 +104,26 @@ class SearchQueueTests(unittest.TestCase):
         restored = manager.get_session(task.id)
         restored.thread.join(5)
         self.assertEqual(restored.budget.max_output_tokens, 32768)
+
+    def test_lean_concurrency_is_independent_and_persistent(self):
+        with patch("search_manager.lean_slots", LeanSlots(3)) as slots:
+            manager = SearchManager(self.root)
+            self.assertEqual(manager.settings.maxConcurrentLean, 0)
+            self.assertEqual(slots.limit, 3)
+            manager.update_settings({"maxConcurrentLean": 2})
+            self.assertEqual(manager.settings.maxConcurrent, 1)
+            self.assertEqual(slots.limit, 2)
+            for value in (-1, 4, True, 1.5):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "maxConcurrentLean"):
+                    manager.update_settings({"maxConcurrentLean": value})
+            restored = SearchManager(self.root)
+            self.assertEqual(restored.update_settings({"maxConcurrent": 4})["maxConcurrentLean"], 2)
+            self.assertEqual(slots.limit, 2)
+
+        with patch("search_manager.lean_slots", LeanSlots(1)) as slots:
+            restored = SearchManager(self.root)
+            self.assertEqual(restored.settings.maxConcurrentLean, 1)
+            self.assertEqual(slots.limit, 1)
 
     def test_explicit_node_budget_is_single_attempt(self):
         task = self.manager.create_session("theorem test : True := by", budget=SearchBudget(max_nodes=1))

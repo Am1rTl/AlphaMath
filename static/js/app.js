@@ -161,6 +161,9 @@ function showRetry(data) {
 
 function show(data) {
   showRetry(data);
+  const resources = data.resources;
+  const activity = resources ? `Server-wide · Lean ${resources.lean.active}/${resources.lean.limit} · Model ${resources.model.active}/${resources.model.limit}` : "";
+  byId("search-resources").textContent = activity;
   if (typeof data.problem === "string" && (!page || input.value !== data.problem)) {
     displayStatement(data.problem, data.problemKind);
   }
@@ -261,6 +264,7 @@ function navigate(id, start = 0) {
 
 function openSession(id) {
   showRetry(null);
+  byId("search-resources").textContent = "";
   session = id;
   page = null;
   document.body.dataset.view = "session";
