@@ -61,6 +61,23 @@ class TestProofAPI(unittest.TestCase):
         self.formalize.assert_not_called()
         self.manager.create_session.assert_not_called()
 
+    def test_reuse_metrics_render_before_any_lean_process_is_started(self):
+        from lean_service import LeanCheckService
+        service = LeanCheckService(ROOT / "Lean", mode="incremental")
+        self.addCleanup(service.close)
+        self.manager.lean_service = service
+        self.manager.queue.counts.return_value = {"running": 0, "queued": 0}
+        response = self.client.get("/api/settings")
+        self.assertEqual(response.status_code, 200)
+        execution = response.get_json()["leanExecution"]
+        self.assertEqual(execution["cache"]["hits"], 0)
+        self.assertEqual(execution["workers"], 0)
+        self.assertEqual(execution["coldChecks"], 0)
+        page = self.client.get("/settings")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b"Reused Lean work", page.data)
+        self.assertIn(b"0 cached results", page.data)
+
     def test_leading_comments_and_unicode_statement_are_accepted_verbatim(self):
         source = (
             "/- Reviewed statement /- nested comment -/ -/\n"

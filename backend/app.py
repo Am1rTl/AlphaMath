@@ -130,7 +130,7 @@ def settings_page():
     return render_template("settings.html", session_id=session_id if re.fullmatch(r"[a-f0-9]{32}", session_id) else None,
                            settings=asdict(search_manager.settings),
                            counts=search_manager.queue.counts(), lean=lean_slots.snapshot(),
-                           provider=provider_slots.snapshot())
+                           provider=provider_slots.snapshot(), lean_execution=search_manager.lean_service.snapshot())
 
 
 @app.route("/api/settings", methods=["GET", "PUT"])
@@ -141,7 +141,8 @@ def settings_api():
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 422
     return jsonify({"settings": asdict(search_manager.settings), "queue": search_manager.queue.counts(),
-                    "lean": lean_slots.snapshot(), "provider": provider_slots.snapshot()})
+                    "lean": lean_slots.snapshot(), "provider": provider_slots.snapshot(),
+                    "leanExecution": search_manager.lean_service.snapshot()})
 
 
 @app.route("/api/health", methods=["GET"])

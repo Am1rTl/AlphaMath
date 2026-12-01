@@ -26,6 +26,7 @@ from premise_index import PremiseIndex
 from generation_limits import NoSpareSlot, provider_slots, spare_proposal
 from search_queue import MAX_PROVIDER_CONCURRENCY, SearchQueue, SearchSettings
 from lean_server import LEAN_TIMEOUT, LeanServerProcess
+from lean_service import LeanCheckService
 from lean_statement import StatementValidationError, looks_like_lean_statement, parse_lean_statement
 from lean_limits import lean_slots
 from llm_prompts import (
@@ -149,6 +150,7 @@ class SearchManager:
     def __init__(self, lean_root: Path, logger: Optional[Any] = None):
         self.sessions: Dict[str, SearchSession] = {}
         self.lean_root = lean_root
+        self.lean_service = LeanCheckService(lean_root)
         self.logger = logger
         self.index_path = BASE_DIR / "backend" / "mathlib_index.json"
         self.mathlib_docs: List[Dict[str, str]] = []
@@ -671,7 +673,8 @@ class SearchManager:
         checkpointed = deque(node for node in session.nodes.values() if node.status == "pending" and node.proposals)
         try:
             if session.lean is None and not session.stop_event.is_set():
-                session.lean = LeanServerProcess(self.lean_root)
+                session.lean = LeanServerProcess(self.lean_root, service=self.lean_service,
+                                                 flight_scope=session.id)
             last_save_time = time.time()
             
             while not session.stop_event.is_set() and session.status == "running":

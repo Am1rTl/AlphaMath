@@ -48,3 +48,14 @@ jobs:
           python -m unittest discover -s tests -v
       - name: Test proof result rendering
         run: node --test tests/test_proof_result.mjs
+      - name: Compare sandboxed cold, incremental, and cached Lean checks
+        timeout-minutes: 3
+        run: python benchmarks/lean_checks.py --output "$RUNNER_TEMP/lean-checks.json"
+      - name: Preserve Lean check measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-checks
+          path: ${{ runner.temp }}/lean-checks.json
+          if-no-files-found: warn
+          retention-days: 30
