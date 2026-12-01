@@ -79,7 +79,7 @@ def ensure_lean_environment():
 
     # 2. Проверяем Mathlib
     # Проверяем наличие СБОРКИ (Mathlib.olean).
-    mathlib_build_marker = LEAN_ROOT / ".lake" / "build" / "lib" / "Mathlib.olean"
+    mathlib_build_marker = LEAN_ROOT / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
     mathlib_pkg_dir = LEAN_ROOT / ".lake" / "packages" / "mathlib"
 
     if not mathlib_build_marker.exists():
@@ -123,7 +123,11 @@ def index() -> Any:
 def create_session():
     data = request.get_json(force=True) or {}
     problem = (data.get("problem") or "").strip()
-    beam_width = int(data.get("beamWidth") or 3)
+    beam_width = data.get("beamWidth", 3)
+    if isinstance(beam_width, str) and beam_width.strip().isdecimal():
+        beam_width = int(beam_width)
+    if type(beam_width) is not int or beam_width < 1:
+        return jsonify({"error": "beamWidth must be a positive integer"}), 422
     if not problem:
         return jsonify({"error": "'problem' is required"}), 422
     session = search_manager.create_session(problem, beam_width=beam_width)

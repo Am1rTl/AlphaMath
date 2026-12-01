@@ -1,5 +1,22 @@
 # MathAG Changelog
 
+## 2026-12-01 — Lean verification and proof search
+
+- Accept an explicit Lean theorem header ending in `:= by` through the existing problem field. Preserve its imports or prepend `import Mathlib` when none are supplied. Natural-language input still uses model-assisted formalization.
+- Give each Lean session a separate document URI. Wait for diagnostics for the current version and replay a potentially complete proof through the Lean compiler. Keep unsolved goals available for the next step and reject compiler errors and reported uses of `sorry`.
+- Try closing a newly stated goal with local Lean tactics before requesting tactics from the model. Deduplicate candidates within an expansion, apply the requested beam width and stop selecting exhausted subtrees.
+- Validate the beam width at the API boundary and check the package build path for the Mathlib artifact during startup.
+- Read OpenRouter credentials from configuration and honor the selected model. Operators with the previously embedded key should revoke it at the provider.
+- Add a reproducible CNF evaluation lemma to the Russian README. The integration test submits it to the search manager, runs Lean with `Std`, and reloads the completed proof from a temporary SQLite database.
+
+Run `python -m unittest discover -s tests -v` from the repository root. The five tests cover consecutive Lean document versions, open and closed goals, invalid tactics and placeholders, exact input, candidate limits, exhausted branches and the persisted CNF proof.
+
+### Remaining research and operational risks
+
+A proof applies to its formal statement and assumptions. Review generated definitions and quantifiers, and record the theorem's axiom dependencies when evaluating research results. Beam width bounds a single expansion. Session-wide limits on nodes, elapsed time and model usage would bound the cost of unsuccessful searches. Before accepting untrusted input on a shared service, isolate Lean workers and restrict their access to files, credentials, the network and compute resources.
+
+The CNF example checks evaluation under a fixed assignment. For performance claims, benchmark a fixed collection of intermediate lemmas using the same Lean, Mathlib and model versions and report proof rate, runtime and model usage. The tests above exercise Lean with its standard library. The full Mathlib and live-provider workflow still needs a separate integration run.
+
 ## 2025-11-22 - Session History & Improved RAG
 
 ### ✨ New Features

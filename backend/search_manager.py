@@ -35,6 +35,8 @@ from llm_prompts import (
 )
 
 MAX_REPAIR_ATTEMPTS = 2
+LEAN_HEADER = re.compile(r"(?:import [\w.]+[ \t]*\n\s*)*(?:theorem|lemma|example)\s")
+
 
 
 def _node_id() -> str:
@@ -381,32 +383,16 @@ class SearchManager:
                     break
                 
                 if node.status == "verified":
-                    # [MODIFIED] Проверка на "чистоту" победы
-                    # Если доказательство содержит sorry/admit, мы НЕ считаем это успехом.
-                    # Мы просто оставляем этот узел в дереве (как тупик) и ищем дальше.
-                    if "sorry" in node.lean_code or "admit" in node.lean_code:
-                        session.logs.append(_log_entry("Found proof with 'sorry' - treating as partial/failed path.", "warning"))
-                        # Не прерываем цикл (break), пусть ищет честное доказательство
-                    else:
-                        # Настоящая победа
-                        session.status = "completed"
-                        if not session.final_answer:
-                            session.final_answer = node.lean_code
-                        session.logs.append(_log_entry("Proof successfully constructed!", "success"))
-                        # Save before breaking
-                        self._save_session_to_db(session)
-                        break
-                
-                if node.status == "failed":
-                    # Should not happen often with UCT unless all children failed
-                    continue
+                    session.status = "completed"
+                    session.final_answer = session.final_answer or node.lean_code
+                    break
 
                 if node.status == "pending":
                     self._expand_node(session, node)
                     # Backpropagate initial value (e.g. heuristic score of best child or average)
-                    # For simplicity, let's backpropagate the max probability of children
+                    # Use the strongest child evaluation as the expansion reward.
                     if node.children:
-                        best_child_val = max([session.nodes[c].probability for c in node.children], default=0.0)
+                        best_child_val = max(session.nodes[c].value for c in node.children)
                         self._backpropagate(session, node.id, best_child_val)
                     else:
                         self._backpropagate(session, node.id, 0.0)
@@ -425,123 +411,115 @@ class SearchManager:
             # Final save on completion
             self._save_session_to_db(session)
 
+    def _generate_tactics(self, session: SearchSession, node: SearchNode) -> List[str]:
+        # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
+        # Используем цель как поисковый запрос
+        query = node.goal_state.replace('\n', ' ').strip() or node.details
+        retrieved_hints = self._retrieve_hints(
+            query,
+            goal_state=node.goal_state,
+            problem_context=session.problem,
+            top_k=3
+        )
+
+        if retrieved_hints:
+            hint_names = [h.get('name', 'unknown') for h in retrieved_hints]
+            session.logs.append(_log_entry(f"   [RAG] Found hints: {hint_names}", "info"))
+
+        # Наследуем план от родителя, если его нет у текущего узла
+        current_plan = node.sketch
+        if not current_plan and node.parent_id:
+            parent = session.nodes.get(node.parent_id)
+            if parent:
+                current_plan = parent.sketch
+
+        # Если плана всё еще нет (это значит, мы только что формализовали теорему и это первый шаг доказательства),
+        # давайте сгенерируем его сейчас!
+        if not current_plan:
+            session.logs.append(_log_entry("Generating high-level proof sketch...", "system"))
+            try:
+                current_plan = generate_proof_plan(session.problem, node.lean_code)
+                node.sketch = current_plan # Сохраняем в текущий узел
+                session.logs.append(_log_entry(f"Proof Sketch: {current_plan[:100]}...", "info"))
+            except Exception as e:
+                session.logs.append(_log_entry(f"Sketch generation failed: {e}", "warning"))
+
+        # Передаем найденные подсказки в LLM
+        return generate_next_tactic(
+            node.goal_state or node.details,
+            node.lean_code,
+            hints=retrieved_hints,
+            plan=current_plan
+        )
+
     def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))
         
         context_code = node.lean_code
-        is_root_formalization = False
 
         # 1. Генерация: Если кода нет, создаем заголовок теоремы. Иначе - тактики.
-        if not context_code.strip():
-            is_root_formalization = True
-            try:
-                candidates = formalize_problem_statement(node.details)
-            except Exception as exc:
-                session.logs.append(_log_entry(f"Formalization failed: {exc}", "error"))
-                node.status = "failed"
-                return
-        else:
-            try:
-                # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
-                # Используем цель как поисковый запрос
-                query = node.goal_state.replace('\n', ' ').strip() or node.details
-                retrieved_hints = self._retrieve_hints(
-                    query, 
-                    goal_state=node.goal_state, 
-                    problem_context=session.problem,
-                    top_k=3
-                )
-                
-                if retrieved_hints:
-                    hint_names = [h.get('name', 'unknown') for h in retrieved_hints]
-                    session.logs.append(_log_entry(f"   [RAG] Found hints: {hint_names}", "info"))
+        is_root_formalization = not context_code.strip()
+        local_tactic = "solve | rfl | assumption | simp | omega | decide"
+        local_code = f"{context_code}\n  {local_tactic}"
+        local_result = None
+        if not is_root_formalization and node.depth == 1:
+            result = session.lean.verify(local_code, timeout=60)
+            if result[0] and not result[2].strip():
+                local_result = result
 
-                # Наследуем план от родителя, если его нет у текущего узла
-                current_plan = node.sketch
-                if not current_plan and node.parent_id:
-                    parent = session.nodes.get(node.parent_id)
-                    if parent:
-                        current_plan = parent.sketch
-
-                # Если плана всё еще нет (это значит, мы только что формализовали теорему и это первый шаг доказательства),
-                # давайте сгенерируем его сейчас!
-                if not current_plan:
-                    session.logs.append(_log_entry("Generating high-level proof sketch...", "system"))
-                    try:
-                        current_plan = generate_proof_plan(session.problem, context_code)
-                        node.sketch = current_plan # Сохраняем в текущий узел
-                        session.logs.append(_log_entry(f"Proof Sketch: {current_plan[:100]}...", "info"))
-                    except Exception as e:
-                        session.logs.append(_log_entry(f"Sketch generation failed: {e}", "warning"))
-
-                # Передаем найденные подсказки в LLM
-                candidates = generate_next_tactic(
-                    node.goal_state or node.details, 
-                    context_code,
-                    hints=retrieved_hints,
-                    plan=current_plan
-                )
-            except Exception as exc:
-                session.logs.append(_log_entry(f"Tactic generation failed: {exc}", "error"))
-                node.status = "failed"
-                return
-
-        if not candidates:
-            session.logs.append(_log_entry("No candidates generated by LLM.", "warning"))
+        try:
+            if local_result:
+                candidates = [local_tactic]
+            elif is_root_formalization:
+                if LEAN_HEADER.match(node.details) and node.details.rstrip().endswith(":= by"):
+                    candidates = [node.details]
+                else:
+                    candidates = formalize_problem_statement(node.details)
+            else:
+                candidates = self._generate_tactics(session, node)
+        except Exception as exc:
+            session.logs.append(_log_entry(f"Candidate generation failed: {exc}", "error"))
             node.status = "failed"
             return
 
         # 2. Проверка кандидатов
         created_children = False
-        for candidate in candidates:
-            candidate = candidate.strip()
-            if not candidate:
+        unique_candidates = dict.fromkeys(c.strip() for c in candidates if isinstance(c, str) and c.strip())
+        for candidate in list(unique_candidates)[:session.beam_width]:
+            if session.stop_event.is_set():
+                return
+            if re.search(r"\b(sorry|admit)\b", candidate):
+                session.logs.append(_log_entry("Skipped candidate containing a proof placeholder.", "warning"))
                 continue
-            
-            # Определяем, является ли тактика "читерской"
-            is_cheating = "sorry" in candidate or "admit" in candidate
             
             # [FIX] Добавляем 'skip', чтобы Lean не падал с ошибкой "unexpected end of input"
             # если код заканчивается на ':= by'.
             if is_root_formalization:
                 # Код для проверки (с фиктивной тактикой)
-                verification_code = f"import Mathlib\n\n{candidate}\n  skip"
-                # Код для сохранения (чистый, чтобы дальше продолжать доказательство)
-                storage_code = f"import Mathlib\n\n{candidate}"
+                storage_code = candidate if candidate.startswith("import ") else f"import Mathlib\n\n{candidate}"
+                verification_code = f"{storage_code}\n  skip"
             else:
-                verification_code = f"{context_code}\n{candidate}".strip()
+                indented = "\n".join("  " + line for line in candidate.splitlines())
+                verification_code = f"{context_code}\n{indented}"
                 storage_code = verification_code
 
             # [FIX] Увеличиваем таймаут до 60 секунд для импорта Mathlib
             verify_timeout = 90.0 if is_root_formalization else 60.0
             
             # Проверяем verification_code, но сохраняем storage_code
-            success, msg, new_goal_state = session.lean.verify(verification_code, timeout=verify_timeout)
+            success, msg, new_goal_state = local_result or session.lean.verify(verification_code, timeout=verify_timeout)
             
+            if success and is_root_formalization and not new_goal_state.strip():
+                session.logs.append(_log_entry("Header produced no open proof goal.", "warning"))
+                continue
+
             if success:
                 created_children = True
                 
-                # Если мы использовали 'skip', цель не закрыта, даже если Lean так не считает
-                # (хотя skip не закрывает цели, но на всякий случай)
                 is_complete = not new_goal_state.strip()
-                
-                # Если это начало доказательства, оно точно не закончено
-                if is_root_formalization:
-                    is_complete = False
-
                 child_status = "verified" if is_complete else "pending"
                 
-                score = 1.0 if is_root_formalization else evaluate_goal_llm(session.problem, new_goal_state)
-                if is_complete: 
-                    score = 1.0
-                
-                # [NEW] ШТРАФ ЗА SORRY
-                # Если доказано через sorry, ставим почти ноль.
-                # Это сигнал для MCTS: "Сюда не ходи, тут плохо".
-                if is_cheating:
-                    score = 0.01
-                    # Технически Lean доволен, но мы помечаем это как предупреждение
-                    session.logs.append(_log_entry(f"   -> Tactic uses 'sorry/admit' - applying penalty score", "warning"))
+                score = 1.0 if is_root_formalization or is_complete else evaluate_goal_llm(session.problem, new_goal_state)
 
                 # Обрезаем длинные названия для UI
                 display_name = candidate[:40] + "..." if len(candidate) > 40 else candidate
@@ -565,8 +543,8 @@ class SearchManager:
                 step_type = "Formalization" if is_root_formalization else "Tactic"
                 session.logs.append(_log_entry(f"   -> {step_type} OK: {display_name}", "info"))
                 
-                # [FIX] Не останавливаемся, если это "читерская" победа
-                if is_complete and not is_cheating:
+                if is_complete:
+                    node.status = "expanded"
                     session.logs.append(_log_entry(f"Verified proof path found!", "success"))
                     session.logs.append(_log_entry(f"Generating human-readable explanation...", "system"))
                     
@@ -604,12 +582,16 @@ class SearchManager:
         if not root:
             return None
         node = root
-        while node.children:
-            children = [session.nodes[cid] for cid in node.children]
-            node = max(children, key=lambda child: self._uct_value(node, child))
-            if node.visits == 0 or not node.children:
-                break
-        return node
+        while node.status == "expanded":
+            children = [session.nodes[cid] for cid in node.children if session.nodes[cid].status != "failed"]
+            if children:
+                node = max(children, key=lambda child: (self._uct_value(node, child), child.value))
+            else:
+                node.status = "failed"
+                if node.parent_id is None:
+                    return None
+                node = session.nodes[node.parent_id]
+        return node if node.status in {"pending", "verified"} else None
 
     def _uct_value(self, parent: SearchNode, child: SearchNode, c: float = 1.4) -> float:
         if child.status == "failed":

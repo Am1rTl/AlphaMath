@@ -1,10 +1,11 @@
 import json
 import queue
 import threading
-import time
+import subprocess
+import uuid
 from pathlib import Path
-from subprocess import Popen, PIPE
-from typing import Any, Dict, List, Optional, Tuple
+from subprocess import Popen, PIPE, DEVNULL
+from typing import Any, Dict, List, Tuple
 
 LSP_HEADERS_END = b"\r\n\r\n"
 
@@ -14,24 +15,21 @@ class LeanServerProcess:
     for updating document text, reading diagnostics, and querying the goal state."""
 
     def __init__(self, lean_root: Path):
-        self.lean_root = Path(lean_root)
+        self.lean_root = Path(lean_root).resolve()
         self.proc = Popen(
-            ["bash", "-lc", f"cd {self.lean_root} && lake env lean --server"],
+            ["lake", "env", "lean", "--server"],
+            cwd=self.lean_root,
             stdin=PIPE,
             stdout=PIPE,
-            stderr=PIPE,
+            stderr=DEVNULL,
         )
         self._lock = threading.Lock()
         self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._pending: Dict[int, queue.Queue] = {}
-        self._diagnostics_queue: "queue.Queue[List[Dict[str, Any]]]" = queue.Queue()
+        self._diagnostics_queue: "queue.Queue[Tuple[int, List[Dict[str, Any]]]]" = queue.Queue()
         self._next_request_id = 0
-        self._doc_uri = f"file://{(self.lean_root / 'tmp_proofs' / 'session.lean').resolve()}"
+        self._doc_uri = (self.lean_root / f"Search_{uuid.uuid4().hex}.lean").as_uri()
         self._version = 0
-        (self.lean_root / "tmp_proofs").mkdir(parents=True, exist_ok=True)
-        # Create the file on disk to ensure Lean respects it
-        with open(self.lean_root / 'tmp_proofs' / 'session.lean', 'w') as f:
-            f.write("")
         self._running = True
         self._reader_thread.start()
         self._initialize()
@@ -40,7 +38,7 @@ class LeanServerProcess:
         params = {
             "processId": None,
             "rootPath": str(self.lean_root),
-            "rootUri": f"file://{self.lean_root}",
+            "rootUri": self.lean_root.as_uri(),
             "capabilities": {},
         }
         self._send_request("initialize", params)
@@ -75,76 +73,64 @@ class LeanServerProcess:
             pass
 
     def verify(self, text: str, timeout: float = 5.0) -> Tuple[bool, str, str]:
-        # [FIX 1] Race Condition: Clear queue from old messages
-        # (e.g., from didOpen or previous checks) before starting new verification.
         self._clear_diagnostics_queue()
-
-        # 1. Verify original code
         self.update_text(text)
-        diagnostics = self._collect_diagnostics(timeout=timeout)
-        
-        # Check for errors in original code
-        # [FIX 2] Logic Error: Filter out "unsolved goals" error
-        errors = []
-        for d in diagnostics:
-            if d.get('severity', 0) == 1:  # 1 is Error
-                msg = d.get('message', '').lower()
-                # Lean 4 reports an error if there are unsolved goals.
-                # For us this is not a fatal error, just a "pending" status.
-                if "unsolved goals" not in msg:
-                    errors.append(d)
+        try:
+            self._send_request(
+                "textDocument/waitForDiagnostics",
+                {"uri": self._doc_uri, "version": self._version},
+                timeout=timeout,
+            )
+        except queue.Empty:
+            return False, "Lean diagnostics timed out.", ""
 
-        if errors:
-            message = "\n".join(f"{d.get('message')}" for d in errors)
-            return False, message, ""
-
-        # 2. Completeness Probe with Marker
-        marker = "PROBE_MARKER"
-        probe_text = text + f'\n\n#check "{marker}"'
-        
-        # Clear queue before sending probe to avoid catching "echo" from step 1
-        self._clear_diagnostics_queue()
-        self.update_text(probe_text)
-        
-        # Wait for diagnostics that contain the marker
-        probe_diagnostics = []
-        start_time = time.time()
-        found_marker = False
-        while time.time() - start_time < timeout:
+        diagnostics = None
+        while True:
             try:
-                batch = self._diagnostics_queue.get(timeout=0.5)
-                
-                has_marker = any(marker in d.get('message', '') for d in batch)
-                if has_marker:
-                    probe_diagnostics = batch
-                    found_marker = True
-                    # Drain remaining
-                    self._clear_diagnostics_queue()
-                    break
+                version, batch = self._diagnostics_queue.get_nowait()
             except queue.Empty:
-                continue
-        
-        # Revert text to original
-        self.update_text(text)
-        self._collect_diagnostics(timeout=1.0)  # Drain
+                break
+            if version == self._version:
+                diagnostics = batch
 
-        if not found_marker:
-            # If marker not found, possibly timed out or Lean failed
-            return False, "Server timed out or failed to process probe.", ""
+        goals = []
+        for diagnostic in diagnostics or []:
+            message = diagnostic.get("message", "")
+            if diagnostic.get("severity") == 1:
+                if message.startswith("unsolved goals"):
+                    goals.append(message)
+                else:
+                    return False, message, ""
+            if "uses 'sorry'" in message:
+                return False, message, ""
+        if goals:
+            return True, "Step valid, goals remain.", "\n\n".join(goals)
 
-        # Analyze probe results
-        # Here "unsolved goals" will be present if the proof is not finished,
-        # and this will correctly set is_complete to False.
-        probe_errors = [d for d in probe_diagnostics if d.get('severity', 0) == 1]
-        
-        is_complete = len(probe_errors) == 0
-        
-        if is_complete:
-            return True, "Proof complete.", ""
-        else:
-            # Here too there's protection from race condition inside _request_goal_state_stable
-            goal_state = self._request_goal_state_stable(text)
-            return True, "Step valid, goals remain.", goal_state
+        # LSP can publish incremental diagnostics. Replay the exact source before
+        # accepting a closed proof, independently of notification timing.
+        try:
+            result = subprocess.run(
+                ["lake", "env", "lean", "--stdin", "--json"], cwd=self.lean_root,
+                input=text, capture_output=True, text=True, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "Final Lean check timed out.", ""
+        goals = []
+        for line in result.stdout.splitlines():
+            try:
+                diagnostic = json.loads(line)
+            except ValueError:
+                return False, line, ""
+            message = diagnostic.get("data", "")
+            if diagnostic.get("kind") == "Tactic.unsolvedGoals":
+                goals.append(message)
+            elif diagnostic.get("severity") == "error" or "uses 'sorry'" in message:
+                return False, message, ""
+        if goals and not result.stderr:
+            return True, "Step valid, goals remain.", "\n\n".join(goals)
+        if result.returncode:
+            return False, result.stderr or result.stdout or "Lean exited with an error.", ""
+        return True, "Proof complete.", ""
 
     def shutdown(self) -> None:
         if not self._running:
@@ -157,68 +143,12 @@ class LeanServerProcess:
         self._running = False
         if self.proc:
             self.proc.kill()
+            self.proc.wait()
+            self._reader_thread.join(timeout=1)
+            self.proc.stdin.close()
+            self.proc.stdout.close()
 
-    def _request_goal_state_stable(self, text: str, retries: int = 10, delay: float = 0.5) -> str:
-        """Attempts to fetch goal state, retrying if empty to avoid race conditions
-        where Lean hasn't finished elaborating the new tactic yet."""
-        for i in range(retries):
-            gs = self._request_goal_state(text)
-            if gs.strip():
-                return gs
-            # If empty, wait a bit and retry, just in case it's a race condition.
-            # Only if it's truly solved will it remain empty consistently.
-            if i < retries - 1:
-                time.sleep(delay)
-        return ""
-
-    def _request_goal_state(self, text: str) -> str:
-        lines = text.splitlines()
-        line = max(len(lines) - 1, 0)
-        character = len(lines[-1]) if lines else 0
-        params = {
-            "textDocument": {"uri": self._doc_uri},
-            "position": {"line": line, "character": character},
-        }
-        response = self._send_request("$/lean/plainGoal", params)
-        goals = response.get("goals") or []
-        if not goals:
-            return ""
-        goal_texts = []
-        for goal in goals:
-            if isinstance(goal, str):
-                goal_texts.append(goal)
-                continue
-            rendered = goal.get("rendered")
-            if rendered:
-                goal_texts.append(rendered)
-            else:
-                goal_texts.append(goal.get("goal", ""))
-        return "\n\n".join(filter(None, goal_texts)).strip()
-
-    def _collect_diagnostics(self, timeout: float) -> List[Dict[str, Any]]:
-        diagnostics: List[Dict[str, Any]] = []
-        try:
-            # Wait for the first diagnostic message
-            diag = self._diagnostics_queue.get(timeout=timeout)
-            diagnostics = diag
-            
-            # If empty, it might be a "clear" message. Wait a bit for the real one.
-            if not diagnostics:
-                try:
-                    diag = self._diagnostics_queue.get(timeout=0.5)
-                    diagnostics = diag
-                except queue.Empty:
-                    pass
-
-            # Drain any immediate follow-up diagnostics
-            while True:
-                diag = self._diagnostics_queue.get_nowait()
-                diagnostics = diag
-        except queue.Empty:
-            pass
-        return diagnostics
-
-    def _send_request(self, method: str, params: Dict[str, Any]) -> Any:
+    def _send_request(self, method: str, params: Dict[str, Any], timeout: float = 10) -> Any:
         request_id = self._next_request_id
         self._next_request_id += 1
         payload = {
@@ -231,7 +161,10 @@ class LeanServerProcess:
         self._pending[request_id] = response_queue
         self._write_message(payload)
         try:
-            return response_queue.get(timeout=10)
+            response = response_queue.get(timeout=timeout)
+            if "error" in response:
+                raise RuntimeError(response["error"].get("message", "Lean request failed"))
+            return response.get("result")
         finally:
             self._pending.pop(request_id, None)
 
@@ -282,7 +215,7 @@ class LeanServerProcess:
             request_id = message["id"]
             response_queue = self._pending.get(request_id)
             if response_queue is not None:
-                response_queue.put(message.get("result") or message.get("error") or {})
+                response_queue.put(message)
         else:
             method = message.get("method")
             if method == "textDocument/publishDiagnostics":
@@ -290,4 +223,4 @@ class LeanServerProcess:
                 msg_uri = params.get("uri")
                 if msg_uri == self._doc_uri:
                     diagnostics = params.get("diagnostics") or []
-                    self._diagnostics_queue.put(diagnostics)
+                    self._diagnostics_queue.put((params.get("version"), diagnostics))

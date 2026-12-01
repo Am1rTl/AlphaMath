@@ -1,83 +1,74 @@
+import shutil
 import sys
+import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
 from pathlib import Path
+from unittest.mock import Mock, patch
 
-# Mock openai before importing backend modules
-sys.modules["openai"] = MagicMock()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+from search_manager import SearchManager, SearchNode, SearchSession
 
-# Add backend to path
-sys.path.append(str(Path(__file__).resolve().parents[1] / "backend"))
-
-from search_manager import SearchManager, SearchSession, SearchNode
 
 class TestSearchLogic(unittest.TestCase):
     def setUp(self):
-        self.lean_root = Path("/tmp/lean_mock")
-        self.manager = SearchManager(self.lean_root)
-        
-        # Mock dependencies
-        self.manager.embedding_model = None
-        
-    @patch("search_manager.generate_next_tactic")
-    @patch("search_manager.evaluate_goal_llm")
-    @patch("search_manager.LeanServerProcess")
-    def test_search_expansion(self, mock_lean_cls, mock_eval, mock_gen_tactic):
-        # Setup Mocks
-        mock_lean = mock_lean_cls.return_value
-        mock_lean.verify.side_effect = [
-            (True, "ok", "n : Nat |- n + 0 = n"), # First tactic success, new goal
-            (True, "ok", ""), # Second tactic success, no goal (verified)
-        ]
-        
-        mock_gen_tactic.return_value = ["intro n", "rw [Nat.add_zero]"]
-        mock_eval.return_value = 0.8
-        
-        # Create Session
-        session = self.manager.create_session("forall n, n + 0 = n")
-        session.lean = mock_lean # Inject mock lean
-        
-        # Run one step of search loop (manually to control)
-        # 1. Select root
-        node = self.manager._select_node(session)
-        self.assertEqual(node.depth, 0)
-        self.assertEqual(node.status, "searching") # Initial status in create_session is 'searching' but loop checks for 'pending'
-        
-        # Fix: create_session sets root status to 'searching', but _search_loop expects 'pending' for expansion?
-        # Let's check code. create_session sets status="searching".
-        # My new loop checks: if node.status == "pending": expand.
-        # I should probably update create_session to set root status to 'pending' or handle 'searching'.
-        # Or just manually set it for test.
-        node.status = "pending"
-        
-        # Expand
-        self.manager._expand_node(session, node)
-        
-        # Check children
-        self.assertEqual(len(node.children), 2)
-        self.assertEqual(node.status, "expanded")
-        
-        child1 = session.nodes[node.children[0]]
-        child2 = session.nodes[node.children[1]]
-        
-        self.assertEqual(child1.details, "intro n")
-        self.assertEqual(child1.status, "pending")
-        self.assertEqual(child1.goal_state, "n : Nat |- n + 0 = n")
-        
-        self.assertEqual(child2.details, "rw [Nat.add_zero]")
-        self.assertEqual(child2.status, "verified") # Because mock returned empty goal
-        self.assertEqual(child2.goal_state, "")
+        self.manager = SearchManager.__new__(SearchManager)
+        self.manager.logger = None
+        self.manager._save_session_to_db = Mock()
+        self.header = "theorem sample (n : Nat) : n + 0 = n := by"
+        self.root = SearchNode("root", None, 0, "root", self.header, "pending", 1)
+        self.session = SearchSession("test", self.header, "running", root_id="root",
+                                     nodes={"root": self.root}, lean=Mock(), beam_width=2)
 
-        # Test loop finding verified node
-        # Set child2 as selected
-        # In real loop, UCT would pick.
-        
-        # Let's run search loop logic for child2
-        child2.visits = 1 # Hack to simulate selection
-        
-        # If we select child2 (verified), loop should finish
-        # We can't easily test the loop 'break' without running it in thread or modifying it.
-        # But we verified _expand_node logic which was the main change.
+    @patch("search_manager.explain_proof_to_human", return_value="Explanation")
+    @patch("search_manager.formalize_problem_statement")
+    def test_exact_header_and_local_proof(self, formalize, explain):
+        self.session.lean.verify.side_effect = [(True, "", "⊢ n + 0 = n"), (True, "", "")]
+        self.manager._search_loop(self.session)
+        formalize.assert_not_called()
+        self.assertEqual(self.session.status, "completed")
+        code = explain.call_args.args[1]
+        self.assertTrue(code.startswith("import Mathlib\n\n" + self.header + "\n  solve"))
+        self.assertEqual(code, self.session.lean.verify.call_args.args[0])
 
-if __name__ == "__main__":
-    unittest.main()
+    @patch("search_manager.formalize_problem_statement", return_value=[" A ", "A", "B", "C"])
+    def test_duplicate_and_width_limit(self, _):
+        self.root.details = "A natural language problem"
+        self.session.lean.verify.return_value = (False, "error", "")
+        self.manager._expand_node(self.session, self.root)
+        checks = [call.args[0] for call in self.session.lean.verify.call_args_list]
+        self.assertEqual(checks, ["import Mathlib\n\nA\n  skip", "import Mathlib\n\nB\n  skip"])
+        self.assertIsNone(self.manager._select_node(self.session))
+
+    def test_exhausted_subtree(self):
+        self.root.status = "expanded"
+        for name, parent, status in [("a", "root", "expanded"), ("b", "a", "failed"),
+                                     ("c", "root", "pending")]:
+            self.session.nodes[name] = SearchNode(name, parent, 1, name, "", status, 1)
+            self.session.nodes[parent].children.append(name)
+        self.assertEqual(self.manager._select_node(self.session).id, "c")
+        self.session.nodes["c"].status = "failed"
+        self.assertIsNone(self.manager._select_node(self.session))
+
+
+class TestSatLemma(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("lake"), "Lean toolchain required")
+    def test_persisted_proof(self):
+        statement = """import Std
+
+theorem cnf_append {Lit : Type} (eval : Lit → Bool) (f g : List (List Lit)) :
+    (f ++ g).all (fun c => c.any eval) =
+      (f.all (fun c => c.any eval) && g.all (fun c => c.any eval)) := by"""
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            shutil.copy(Path(__file__).resolve().parents[1] / "Lean/lean-toolchain", project)
+            (project / "lakefile.toml").write_text('name = "test"\n')
+            with patch("search_manager.DB_PATH", project / "test.db"), \
+                 patch.object(SearchManager, "_load_search_index"), \
+                 patch.dict("os.environ", {"OPENROUTER_API_KEY": ""}):
+                manager = SearchManager(project)
+                session = manager.create_session(statement)
+                session.thread.join(timeout=60)
+                self.assertFalse(session.thread.is_alive())
+                saved = manager._load_session_from_db(session.id)
+                self.assertEqual(saved.status, "completed", saved.logs)
+                self.assertTrue(saved.final_answer.startswith(statement + "\n  solve"))

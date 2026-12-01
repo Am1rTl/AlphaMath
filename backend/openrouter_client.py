@@ -2,7 +2,6 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 
-from openai import OpenAI
 
 
 class OpenRouterError(Exception):
@@ -21,13 +20,8 @@ class OpenRouterClient:
         app_name: Optional[str] = None,
         base_url: Optional[str] = None,
     ) -> None:
-        self.api_key = api_key or os.getenv("OPENROUTER_API_KEY", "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")
-        #self.model = model or os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-r1-0528-qwen3-8b")
-        #self.model = "google/gemini-2.0-flash-lite-001"
-        #self.model = "qwen/qwen3-32b"
-        #self.model = "openai/gpt-5-nano"
-        self.model = "google/gemini-2.5-flash-lite-preview-09-2025"
-        #self.model = "google/gemini-2.5-flash"
+        self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
+        self.model = model or os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash-lite-preview-09-2025")
         self.site_url = site_url or os.getenv("OPENROUTER_SITE_URL", "https://example.com")
         self.app_name = app_name or os.getenv("OPENROUTER_APP_NAME", "MathAG Agent")
         self.base_url = base_url or os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
@@ -36,6 +30,8 @@ class OpenRouterClient:
             raise OpenRouterError(
                 "OPENROUTER_API_KEY is not set. Please provide it via environment variable."
             )
+
+        from openai import OpenAI
 
         self.client = OpenAI(api_key=self.api_key, base_url=self.base_url)
         self._default_headers = {

@@ -1,0 +1,34 @@
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
+from lean_server import LeanServerProcess
+
+
+@unittest.skipUnless(shutil.which("lake"), "Lean toolchain required")
+class TestLeanServer(unittest.TestCase):
+    def test_consecutive_versions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            shutil.copy(ROOT / "Lean/lean-toolchain", project)
+            (project / "lakefile.toml").write_text('name = "test"\n')
+            lean = LeanServerProcess(project)
+            try:
+                header = "example (n : Nat) : n + 0 = n := by\n  "
+                for tactic, valid, complete in [
+                    ("skip", True, False), ("rfl", True, True),
+                    ("exact false", False, False), ("sorry", False, False),
+                    ("skip", True, False), ("rfl", True, True),
+                ]:
+                    with self.subTest(tactic=tactic):
+                        ok, message, goal = lean.verify(header + tactic, timeout=20)
+                        self.assertEqual(ok, valid, message)
+                        self.assertEqual(ok and not goal, complete, message)
+                        if valid and not complete:
+                            self.assertIn("⊢", goal)
+            finally:
+                lean.shutdown()
