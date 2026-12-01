@@ -9,14 +9,14 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from lean_cache import LEAN_STOPPED, LEAN_TIMEOUT
 from lean_limits import LeanSlots
 from lean_lsp import LeanLspError, LeanLspTimeout
 from lean_server import LeanServerProcess
-from lean_service import LeanCheckService, LeanEnvironmentChanged
+from lean_service import LeanCheckService, LeanEnvironmentChanged, _kill
 
 
 HEADER = "theorem checked : True := by"
@@ -87,6 +87,15 @@ class FakeCompiler:
         for message in messages:
             self.output.write((json.dumps(message) + "\n").encode())
         return None, None
+
+
+class TestColdProcessCleanup(unittest.TestCase):
+    def test_reaped_cold_process_never_signals_a_reusable_numeric_pid(self):
+        process = Mock(pid=999999, returncode=0)
+        with patch("lean_service.os.killpg") as killpg:
+            _kill(process)
+        killpg.assert_not_called()
+        process.kill.assert_not_called()
 
 
 class TestLeanCheckService(unittest.TestCase):

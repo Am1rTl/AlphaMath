@@ -54,6 +54,8 @@ def parse_diagnostics(text, messages, returncode):
 
 
 def _kill(proc):
+    if proc.returncode is not None:
+        return  # communicate()/poll() already reaped it; its PID can be reused.
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -115,6 +117,13 @@ class LeanCheckService:
                 "--setenv", "LEAN_SYSROOT", "/lean",
                 "--setenv", "LEAN_WORKER_PATH", "/lean/bin/lean",
                 "--ro-bind", str(toolchain), "/lean"]
+        # Lean 4.26 initializes its logging clock even with logging disabled,
+        # and reads /etc/localtime directly (TZ=UTC does not bypass that read).
+        # Expose just one public timezone file, preferably UTC, never host /etc.
+        for timezone in (Path("/usr/share/zoneinfo/Etc/UTC"), Path("/etc/localtime")):
+            if timezone.is_file():
+                args.extend(["--ro-bind", str(timezone.resolve()), "/etc/localtime"])
+                break
         for directory in ("/usr/lib", "/usr/lib64", "/lib", "/lib64"):
             if Path(directory).exists():
                 args.extend(["--ro-bind", directory, directory])

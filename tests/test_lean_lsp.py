@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
@@ -15,7 +16,7 @@ from lean_lsp import LeanLspError, LeanLspTimeout, LeanLspWorker, compiler_diagn
 # A fixed protocol peer exercises actual pipes, framing, backpressure, cancellation
 # and version barriers without running generated code or needing Lean installed.
 PEER = r'''
-import json, os, sys, time
+import json, os, subprocess, sys, time
 mode = sys.argv[1]
 def receive():
     size = None
@@ -53,6 +54,9 @@ while True:
         assert reply == {'jsonrpc': '2.0', 'id': 'register', 'result': None}, reply
         send({'id': msg['id'], 'result': {'capabilities': {}}})
         if mode == 'blocked': time.sleep(30)
+        if mode == 'detached':
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                                     start_new_session=True)
     elif method == 'textDocument/didOpen':
         text = msg['params']['textDocument']['text']
     elif method == 'textDocument/didChange':
@@ -78,6 +82,10 @@ while True:
             sys.stderr.buffer.write(b'x' * 4096)
             sys.stderr.buffer.flush()
         if mode == 'crash': os._exit(4)
+        if mode == 'stderr-exit':
+            sys.stderr.write('fixture startup failure: missing worker path\n')
+            sys.stderr.flush()
+            os._exit(4)
         if mode == 'fatal':
             send({'method': '$/lean/fileProgress', 'params': {
                 'textDocument': {'uri': uri, 'version': version},
@@ -87,11 +95,12 @@ while True:
         if mode == 'stale': params['version'] -= 1
         if mode == 'future': params['version'] += 1
         send({'method': 'textDocument/publishDiagnostics', 'params': params})
-        if mode in ('final-error', 'echo', 'incremental'):
+        if mode in ('final-error', 'echo', 'incremental', 'detached'):
             params = dict(params, diagnostics=[{
                 'range': {'start': {'line': 0, 'character': 0},
                           'end': {'line': 0, 'character': 1}},
-                'message': text if mode == 'echo' else 'real final error', 'severity': 1}])
+                'message': str(child.pid) if mode == 'detached' else
+                           text if mode == 'echo' else 'real final error', 'severity': 1}])
             send({'method': 'textDocument/publishDiagnostics', 'params': params})
             if mode == 'incremental':
                 send({'method': 'textDocument/publishDiagnostics', 'params':
@@ -148,6 +157,58 @@ class TestLeanLspTransport(unittest.TestCase):
         with self.assertRaisesRegex(LeanLspError, 'output limit'):
             worker.check('fixture', time.monotonic() + 5)
         self.assertTrue(worker.closed)
+
+    def test_exit_preserves_stderr_even_when_stdout_eof_is_ready_first(self):
+        worker = self.worker('stderr-exit')
+        with self.assertRaisesRegex(LeanLspError, 'fixture startup failure: missing worker path'):
+            worker.check('fixture', time.monotonic() + 5)
+
+    def test_reaped_watchdog_never_signals_a_reusable_numeric_pid(self):
+        worker = LeanLspWorker(['unused-fixture-command'])
+        process = Mock(pid=999999, returncode=None)
+        worker.process = process
+
+        def finish_diagnostics(*args):
+            worker._diagnostics = []
+            return {}
+
+        def reap():
+            process.returncode = 1
+            return 1
+
+        process.poll.side_effect = reap
+        with patch.object(worker, '_request', side_effect=finish_diagnostics), \
+                patch('lean_lsp._kill_descendants') as descendants, \
+                patch('lean_lsp.os.killpg') as killpg:
+            with self.assertRaisesRegex(LeanLspError, 'exited before completing'):
+                worker.check('fixture', time.monotonic() + 5)
+            worker.close()
+        process.poll.assert_called_once()
+        descendants.assert_not_called()
+        killpg.assert_not_called()
+        process.kill.assert_not_called()
+        self.assertTrue(worker.closed)
+
+    @unittest.skipUnless(hasattr(os, 'pidfd_open') and
+                         Path(f'/proc/self/task/{os.getpid()}/children').exists(),
+                         'Linux pidfds and descendant procfs required')
+    def test_close_terminates_a_verified_child_in_a_separate_session(self):
+        worker = self.worker('detached')
+        diagnostics = worker.check('fixture', time.monotonic() + 5)
+        child = int(diagnostics[0]['data'])
+        self.assertNotEqual(os.getsid(child), os.getsid(worker.pid))
+        worker.close()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                state = Path(f'/proc/{child}/stat').read_text().rsplit(')', 1)[1].split()[0]
+            except FileNotFoundError:
+                break
+            if state == 'Z':
+                break  # Dead; its new parent is responsible for reaping it.
+            time.sleep(0.005)
+        else:
+            self.fail('The detached descendant survived worker shutdown')
 
     def test_timeout_covers_a_child_that_stops_reading_large_requests(self):
         worker = self.worker('blocked')

@@ -8,6 +8,7 @@ check requires diagnostics for the exact document version followed by Lean's
 from collections import deque
 import json
 import os
+from pathlib import Path
 import selectors
 import signal
 import subprocess
@@ -21,6 +22,62 @@ class LeanLspError(RuntimeError):
 
 class LeanLspTimeout(TimeoutError):
     """The absolute request deadline expired, including startup and pipe I/O."""
+
+
+def _process_identity(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[1]), int(fields[19])  # parent PID and start-time ticks
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _kill_descendants(pid, identity):
+    """Signal only verified descendants, using pidfds to prevent PID-reuse races.
+
+    Lean's watchdog starts its file worker in a separate session. Production's
+    Bubblewrap PID namespace also kills that tree; pidfds cover trusted direct
+    compiler fixtures without relying on process-group membership.
+    """
+    if identity is None or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return
+    pending, seen, handles = [(pid, identity)], set(), []
+    try:
+        while pending and len(seen) < 512:
+            parent, expected = pending.pop()
+            if parent in seen or _process_identity(parent) != expected:
+                continue
+            seen.add(parent)
+            try:
+                children = set()
+                for task in Path(f"/proc/{parent}/task").iterdir():
+                    try:
+                        children.update(int(value) for value in (task / "children").read_text().split())
+                    except (OSError, ValueError):
+                        continue  # A sibling thread may have exited during enumeration.
+            except (OSError, ValueError):
+                continue
+            for child in children:
+                before = _process_identity(child)
+                if before is None or before[0] != parent:
+                    continue
+                try:
+                    fd = os.pidfd_open(child)
+                except OSError:
+                    continue
+                if _process_identity(child) != before:
+                    os.close(fd)
+                    continue
+                handles.append(fd)
+                pending.append((child, before))
+        for fd in reversed(handles):
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except OSError:
+                pass
+    finally:
+        for fd in handles:
+            os.close(fd)
 
 
 def _position(text, offset):
@@ -108,6 +165,8 @@ class LeanLspWorker:
         self._request_id = 0
         self._request_bytes = 0
         self._diagnostics = None
+        self._process_identity = None
+        self._aborted = False
 
     @property
     def pid(self):
@@ -177,6 +236,7 @@ class LeanLspWorker:
                 self.command, cwd=self.cwd, env=self.env, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                 start_new_session=True)
+            self._process_identity = _process_identity(self.process.pid)
             self._selector = selectors.DefaultSelector()
             for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
                 os.set_blocking(stream.fileno(), False)
@@ -311,6 +371,10 @@ class LeanLspWorker:
             if not chunk:
                 self._selector.unregister(key.fileobj)
                 if key.data == "stdout":
+                    # stdout and stderr can become readable in the same select
+                    # result, with stdout EOF listed first. Preserve the actual
+                    # startup/crash reason before disposing the descriptors.
+                    self._drain_stderr()
                     detail = self._stderr.decode("utf-8", errors="replace")[-500:]
                     raise LeanLspError("Lean worker closed its output" + (f": {detail}" if detail else ""))
                 continue
@@ -324,6 +388,21 @@ class LeanLspWorker:
             else:
                 self._incoming.extend(chunk)
                 self._parse_messages()
+
+    def _drain_stderr(self):
+        while self.process is not None:
+            try:
+                chunk = os.read(self.process.stderr.fileno(), 65536)
+            except (OSError, ValueError):
+                return
+            if not chunk:
+                return
+            self.bytes_received += len(chunk)
+            self._request_bytes += len(chunk)
+            self._stderr.extend(chunk)
+            del self._stderr[:-2048]
+            if self._request_bytes > self.max_output_bytes:
+                raise LeanLspError("Lean worker exceeded the output limit")
 
     def _parse_messages(self):
         while True:
@@ -362,11 +441,17 @@ class LeanLspWorker:
     def _abort(self):
         self._closed.set()
         with self._lifecycle_lock:
+            if self._aborted:
+                return
+            self._aborted = True
             process = self.process
-            if process is not None:
+            # poll() may already have reaped an exited watchdog. Its numeric
+            # PID/group can then be reused, so never signal it after reaping.
+            if process is not None and process.returncode is None:
+                _kill_descendants(process.pid, self._process_identity)
                 try:
-                    # --server owns a watchdog and child file worker.  Killing
-                    # only the watchdog would leak the computation on timeout.
+                    # This group includes the namespace supervisor in production;
+                    # Lean's separately-sessioned worker was handled above.
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
