@@ -14,7 +14,6 @@ jobs:
     timeout-minutes: 15
     env:
       OPENROUTER_API_KEY: ""
-      ALPHAMATH_DB: ${{ runner.temp }}/alphamath-tests.db
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,6 +38,8 @@ jobs:
           tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$LEAN_ARCHIVE/bin" >> "$GITHUB_PATH"
       - name: Test the backend, including sandboxed Lean replay
+        env:
+          ALPHAMATH_DB: ${{ runner.temp }}/alphamath-tests.db
         run: |
           lean --version
           python -m unittest discover -s tests -v

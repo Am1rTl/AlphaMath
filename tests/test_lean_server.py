@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 import shutil
 import subprocess
 import sys
@@ -89,6 +90,39 @@ example : True := by"""
 @unittest.skipUnless(shutil.which("lean"), "Lean toolchain required")
 class TestLeanAuditCompilerFixtures(unittest.TestCase):
     """Compile only these fixed, trusted fixtures; no runtime sandbox fallback."""
+
+    def test_fixed_qualified_unicode_and_anonymous_targets_match_compiler_reports(self):
+        fixtures = [
+            ("theorem Identity.reflexive (n : Nat) : n = n := by", "Identity.reflexive"),
+            ("theorem Algebra.α₁' (n : Nat) : n + 0 = n := by", "Algebra.α₁'"),
+            ("theorem _root_.Identity.reflexive (n : Nat) : n = n := by", "Identity.reflexive"),
+            ("/- The anonymous declaration is the audit target. -/\nexample (n : Nat) : n = n := by",
+             "AlphaMathAuditedExample_compiler_fixture"),
+        ]
+        for header, name in fixtures:
+            with self.subTest(name=name):
+                lean = LeanServerProcess.__new__(LeanServerProcess)
+                lean.output = threading.local()
+
+                def compile_fixture(source, timeout):
+                    # This direct compiler invocation is only for the literal,
+                    # benign core-Lean fixtures above. Production replay stays
+                    # covered separately through the real namespace sandbox.
+                    result = subprocess.run(
+                        ["lean", "-j2", "-M512", "--stdin", "--json"], input=source,
+                        text=True, capture_output=True, timeout=timeout, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    diagnostics = [json.loads(line) for line in result.stdout.splitlines()]
+                    lean.output.axioms = diagnostics[-1]["data"]
+                    return True, "Proof complete", ""
+
+                lean.verify = compile_fixture
+                with patch("lean_server.uuid.uuid4") as unique:
+                    unique.return_value.hex = "compiler_fixture"
+                    ok, report = lean.audit(header + "\n  rfl", header, 20)
+                self.assertTrue(ok, report)
+                self.assertEqual(report, f"'{name}' does not depend on any axioms")
 
     def test_old_decoy_attack_is_valid_lean_but_is_now_rejected(self):
         header = """theorem decoy : True := by
