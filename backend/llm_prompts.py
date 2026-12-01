@@ -52,110 +52,38 @@ def generate_next_tactic(
     history: str, 
     hints: Optional[List[Dict[str, str]]] = None,
     plan: str = ""
-) -> List[str]:
-    # 1. АВТОМАТИЧЕСКАЯ ДЕТЕКЦИЯ ТИПА (Python Logic)
-    # Мы сами проверяем, есть ли в цели символы целых или натуральных чисел
-    type_context_instruction = ""
-    is_integer = "ℤ" in goal_state or "Int" in goal_state
-    is_natural = "ℕ" in goal_state or "Nat" in goal_state
-
-    if is_integer and not is_natural:
-        type_context_instruction = "STRICT MODE: The goal uses Integers (ℤ). ALL lemmas MUST be prefixed with 'Int.' (e.g., use 'Int.even_add', NOT 'Nat.even_add')."
-    elif is_natural and not is_integer:
-        type_context_instruction = "STRICT MODE: The goal uses Natural numbers (ℕ). ALL lemmas MUST be prefixed with 'Nat.' (e.g., use 'Nat.prime_iff', NOT 'Int.prime_iff')."
-    elif is_integer and is_natural:
-        type_context_instruction = "MIXED MODE: The goal contains both ℤ and ℕ. Check variable types carefully before applying theorems."
-
-    # Формируем текст подсказок
-    hints_text = ""
-    if hints:
-        # Добавляем инструкцию к подсказкам
-        hints_list = []
-        for h in hints:
-            name = h.get('name')
-            stmt = h.get('statement')
-            # Если мы точно знаем тип, мы можем даже попытаться "подсказать" префикс прямо здесь
-            if is_integer and not "Int." in name and not "Nat." in name:
-                hints_list.append(f"- {name} (Likely 'Int.{name}'): {stmt}")
-            elif is_natural and not "Int." in name and not "Nat." in name:
-                hints_list.append(f"- {name} (Likely 'Nat.{name}'): {stmt}")
-            else:
-                hints_list.append(f"- {name}: {stmt}")
-        
-        hints_str = "\n".join(hints_list)
-        hints_text = f"\n\nREFERENCED THEOREMS (Use these exact names if applicable):\n{hints_str}"
-
+) -> List[dict | str]:
+    hints_text = "\n".join(f"{h.get('name', '')}: {h.get('statement', '')}" for h in hints or [])
     user_prompt = f"""
-    We are proving a theorem in Lean 4 (Mathlib4).
-    
-    HIGH-LEVEL PROOF PLAN:
-    {plan if plan else "Standard logical derivation."}
-    
-    === TYPE SYSTEM CONTEXT (DETECTED AUTOMATICALLY) ===
-    {type_context_instruction}
-    ====================================================
+    Propose independent next steps for this Lean 4 proof using Mathlib.
+    Choose the number of proposals to match the mathematical opportunities in this goal.
+    For a hard goal consider genuinely different routes, useful intermediate lemmas,
+    consequences of the hypotheses, equivalent formulations and suitable library results.
+    For a forced step, one candidate is enough. Avoid cosmetic variants and no-op tactics.
+    A proposed intermediate claim must itself be proved or opened as a subgoal in Lean.
+    Keep the theorem and its assumptions fixed. Never use sorry, admit, or new axioms.
 
-    IMPORTANT RULES:
-    1. **Lean 4 Syntax Only**: Do NOT use Lean 3 syntax (e.g., avoid 'begin...end', use 'by').
-    2. **Parity**: Use 'Even n' and 'Odd n'. NEVER use 'n.even', 'n even', or 'n.is_even'.
-    3. **Namespace Safety**: If the hint is 'even_or_odd' and mode is Integers, you MUST write 'Int.even_or_odd'.
-    4. **Never output '...' or placeholders**. Write complete, valid Lean code.
-    5. **NO CHEATING**: NEVER use the tactic 'sorry' or 'admit'. If you are stuck, try a simpler step like 'unfold', 'intro', or 'simp'.
+    Proof plan and previously attempted tactics:
+    {plan}
 
-    CRITICAL TACTIC RULES (Fixes for common errors):
-    1. **Proof by Contradiction**: 
-       - IF goal is `A → B` -> use `contrapose` or `contrapose!`.
-       - IF goal is atomic (`Even n`, `False`, etc.) -> use `by_contra h_neg`.
-    2. **Calculations (`calc`)**:
-       - **NEVER** use a raw `calc` block if the current goal is `False` or a logical proposition. `calc` proves equalities.
-       - **CORRECT:** `have h_calc : LHS = RHS := calc ...` (Assign the result to a hypothesis).
-       - **INCORRECT:** `calc ...` (Will fail with "type mismatch").
-    3. **Introductions**:
-       - DO NOT use `intro` if the goal has no arrow `→` or `∀`. (Error: "no additional binders").
-
-    GENERAL PROOF STRATEGIES:
-    1. **Closing Arithmetic Goals (The "Hammer" Tactics)**:
-       - Do not try to prove arithmetic properties manually step-by-step.
-       - Use `omega` (Best for Integers/Naturals, handles inequalities, parity, mod, divisibility).
-       - Use `ring` (For polynomial equalities like `(a+b)^2 = a^2 + 2ab + b^2`).
-       - Use `linarith` (For linear inequalities).
-    2. **Handling Existence (`∃`, `Even`, `Odd`, `dvd`)**:
-       - If `simp` or `aesop` fails to prove `Even x` or `∃ k, ...`, you must provide the witness explicitly.
-       - Example: To prove `Odd (2*k + 1)`, use tactic `use k` followed by `ring` or `omega`.
-       - Do not rely on `unfold` alone; give the value!
-    3. **Cases on Integers**:
-       - Instead of `cases n`, often it is better to use `rw [Int.even_iff_not_odd]` or apply `Int.even_or_odd`.
-       - `cases` on Int creates complex subgoals ('ofNat', 'negSucc') that are hard to manage.
-
-    STRATEGY TIPS:
-    - PRIORITY 1: CHECK RAG HINTS with correct namespaces (see TYPE SYSTEM CONTEXT above).
-    - PRIORITY 2: Try automation first: `omega`, `ring`, `linarith`, `simp`, `aesop`.
-    - For Integers (Int): Avoid "induction n" unless you handle 'ofNat' and 'negSucc'.
-    - Do NOT guess theorem names. Unfold definitions: "unfold Even at *", or use "simp [Even]".
+    Possible library references (check applicability and exact names):
     {hints_text}
 
     Previous code:
     {proof_excerpt(history)}
 
-    Current Goal State:
+    Current goal:
     {goal_state}
 
-    Generate 3 options for the NEXT tactic (only one line of code) that will advance the proof.
-    Respond ONLY with valid JSON using the schema:
-    {{
-      "tactics": [
-        "tactic 1",
-        "tactic 2",
-        "tactic 3"
-      ]
-    }}
+    Return JSON with a "tactics" array of objects. Each object has "idea" (a short
+    mathematical description) and "tactic" (one executable next step in Lean).
+    Order proposals by promise. Use the empty array if no sound step is apparent.
     """
-
     response = _client().chat_json(
         [
             {
                 "role": "system",
-                "content": "You are a Lean 4 expert. You strictly follow namespace instructions and tactic safety rules.",
+                "content": "You are a Lean 4 mathematician exploring candidate proofs.",
             },
             {"role": "user", "content": user_prompt},
         ]

@@ -184,10 +184,10 @@ def create_session():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 422
     problem = data["problem"].strip()
-    beam_width = data.get("beamWidth", 3)
+    beam_width = data.get("beamWidth")
     if isinstance(beam_width, str) and beam_width.strip().isdecimal():
         beam_width = int(beam_width)
-    if type(beam_width) is not int or beam_width < 1:
+    if beam_width is not None and (type(beam_width) is not int or beam_width < 1):
         return jsonify({"error": "beamWidth must be a positive integer"}), 422
     if not problem:
         return jsonify({"error": "'problem' is required"}), 422
@@ -245,11 +245,12 @@ def graph_page(session_id):
     try:
         node = request.args.get("node")
         offset = int(request.args.get("offset", 0))
+        compact = request.args.get("view") == "branch"
         session = search_manager.sessions.get(session_id)
         if session is None:
-            page = search_manager.saved_graph_page(session_id, node, offset)
+            page = search_manager.saved_graph_page(session_id, node, offset, compact)
         else:
-            page = search_manager.graph_page(session, node, offset)
+            page = search_manager.graph_page(session, node, offset, compact)
     except (ValueError, KeyError):
         return jsonify({"error": "Invalid graph node or offset"}), 400
     if page is None:
@@ -267,7 +268,7 @@ def control_session(session_id: str):
     if not isinstance(data, dict) or not isinstance(data.get("command"), str):
         return jsonify({"error": "A control command is required"}), 422
     command = data["command"].lower()
-    if command in {"pause", "resume", "model"}:
+    if command in {"pause", "resume", "model", "adaptive"}:
         if command == "model" and not valid_model(data.get("model")):
             return jsonify({"error": "Invalid model ID"}), 422
         try:

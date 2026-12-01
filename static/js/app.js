@@ -1,3 +1,4 @@
+import {ProofTree} from "./proof-tree.js";
 const byId = id => document.getElementById(id);
 const input = byId("problem-input");
 const solve = byId("solve-button");
@@ -31,7 +32,7 @@ modelInput.addEventListener("focus", async () => {
   }
 });
 const proposals = byId("proposals");
-const canvas = byId("tree-canvas");
+const tree = new ProofTree(byId("tree-wrapper"), id => navigate(id));
 let session = null;
 let node = null;
 let offset = 0;
@@ -39,10 +40,8 @@ let timer;
 let pending;
 let page;
 let version = 0;
-let graphKey = "";
 let pageTag = null;
 let starting = false;
-const parentPages = new Map();
 
 async function api(path, options = {}) {
   const response = await fetch("/api" + path, options);
@@ -56,52 +55,6 @@ function element(tag, text, cls) {
   el.textContent = text;
   if (cls) el.className = cls;
   return el;
-}
-
-function svg(tag, attrs, text) {
-  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
-  for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
-  if (text) el.textContent = text;
-  return el;
-}
-
-function drawGraph(data) {
-  const children = data.children;
-  const height = Math.max(100, 46 * children.length + 24);
-  canvas.setAttribute("viewBox", `0 0 540 ${height}`);
-  canvas.style.minHeight = height + "px";
-  const layer = document.createDocumentFragment();
-  function drawNode(item, x, y, clickable) {
-    const group = svg("g", {class: "graph-node " + item.status, transform: `translate(${x} ${y})`});
-    group.append(svg("title", {}, item.name + " (" + item.status + ")"),
-                 svg("circle", {r: 6}),
-                 svg("text", {x: 12, y: 4}, item.name.slice(0, 25) + (item.childCount ? ` (${item.childCount})` : "")));
-    if (clickable) {
-      group.setAttribute("role", "button");
-      group.setAttribute("tabindex", 0);
-      group.setAttribute("aria-label", item.name + ", " + item.status);
-      const openChild = () => {
-        parentPages.set(data.node.id, data.offset);
-        navigate(item.id);
-      };
-      group.onclick = openChild;
-      group.onkeydown = event => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          openChild();
-        }
-      };
-    }
-    layer.append(group);
-  }
-  children.forEach((item, i) => {
-    const y = 30 + 46 * i;
-    layer.append(svg("path", {d: `M20 ${height / 2} C180 ${height / 2},180 ${y},270 ${y}`,
-                              fill: "none", stroke: "#475569"}));
-    drawNode(item, 270, y, true);
-  });
-  drawNode(data.node, 20, height / 2, false);
-  canvas.replaceChildren(layer);
 }
 
 function show(data) {
@@ -118,16 +71,9 @@ function show(data) {
     data.status === "pausing" ? "Pausing after current node…" : "Pause";
   applyModel.disabled = controlling || !modelInput.value.trim() || !generationOptionsChanged(data.report);
 
-  const key = JSON.stringify([data.node.id, data.node.status, data.node.childCount, data.children]);
-  if (key !== graphKey) {
-    drawGraph(data);
-    graphKey = key;
-  }
-  byId("tree-parent").disabled = !data.parent;
-  byId("tree-prev").disabled = !data.offset;
-  byId("tree-next").disabled = data.offset + data.children.length >= data.node.childCount;
-  byId("tree-range").textContent = data.node.childCount
-    ? `${data.offset + 1}–${data.offset + data.children.length} / ${data.node.childCount}` : "Leaf";
+  tree.pageSize = data.pageSize;
+  tree.observe(data);
+  byId("beam-indicator").textContent = data.report?.beamWidth ? "BRANCH LIMIT: " + data.report.beamWidth : "ADAPTIVE BRANCHING";
   byId("tree-proof").hidden = !data.report?.proofNode;
   byId("node-title").textContent = data.node.name;
   byId("node-status").textContent = data.node.status;
@@ -152,6 +98,7 @@ function cancelLoad() {
 
 async function refresh() {
   if (!session || document.hidden) return;
+  tree.next();
   const ticket = version;
   pending = new AbortController();
   const params = new URLSearchParams({offset});
@@ -163,6 +110,7 @@ async function refresh() {
     });
     if (ticket !== version) return;
     if (response.status === 304 && page) {
+      tree.tick();
       if (activeStatus(page.status) || page.status === "paused") timer = setTimeout(refresh, 2000);
       return;
     }
@@ -179,6 +127,7 @@ async function refresh() {
     if (ticket !== version) return;
     pageTag = response.headers.get("ETag");
     show(data);
+    if (activeStatus(data.status)) tree.tick();
     if (!activeStatus(data.status) && data.status !== "paused") return;
   } catch (error) {
     if (ticket !== version || error.name === "AbortError") return;
@@ -192,18 +141,18 @@ function navigate(id, start = 0) {
   pageTag = null;
   node = id;
   offset = start;
-  byId("tree-range").textContent = "Loading…";
   refresh();
 }
 
 function openSession(id) {
   feedback.textContent = "";
   byId("stop-task").hidden = pauseTask.hidden = applyModel.hidden = true;
-  parentPages.clear();
+  tree.reset(id);
   session = id;
-  graphKey = "";
+  const url = new URL(location.href);
+  url.searchParams.set("session", id);
+  window.history.replaceState(null, "", url);
   page = null;
-  canvas.replaceChildren();
   byId("sidebar").classList.remove("open");
   navigate(null);
 }
@@ -241,9 +190,6 @@ byId("stop-task").onclick = () => controlTask("stop");
 applyModel.onclick = () => controlTask("model");
 pauseTask.onclick = () => controlTask(page?.status === "paused" ? "resume" : "pause");
 
-byId("tree-parent").onclick = () => page && navigate(page.parent, parentPages.get(page.parent) || 0);
-byId("tree-prev").onclick = () => page && navigate(page.node.id, page.offset - page.pageSize);
-byId("tree-next").onclick = () => page && navigate(page.node.id, page.offset + page.pageSize);
 byId("tree-proof").onclick = () => page && navigate(page.report.proofNode);
 document.addEventListener("visibilitychange", () => {
   cancelLoad();
@@ -294,7 +240,11 @@ byId("menu-btn").onclick = async () => {
           if (!confirm("Delete this session?")) return;
           try {
             await api("/session/" + item.id, {method: "DELETE"});
-            if (session === item.id) location.reload();
+            if (session === item.id) {
+              const url = new URL(location.href);
+              url.searchParams.delete("session");
+              location.replace(url);
+            }
             row.remove();
           } catch (error) { byId("phase-indicator").textContent = error.message; }
         };
@@ -311,3 +261,7 @@ byId("menu-btn").onclick = async () => {
   await load(0);
 };
 byId("close-sidebar").onclick = () => byId("sidebar").classList.remove("open");
+
+
+const linkedSession = new URLSearchParams(location.search).get("session");
+if (linkedSession && /^[a-f0-9]{32}$/.test(linkedSession)) openSession(linkedSession);

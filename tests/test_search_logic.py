@@ -85,6 +85,10 @@ class TestSearchLogic(unittest.TestCase):
                 for key, offset in [(None, 0), ("root", 8), ("root", 999), ("17", 0)]:
                     self.assertEqual(manager.saved_graph_page("test", key, offset),
                                      manager.graph_page(self.session, key, offset))
+                    compact = manager.saved_graph_page("test", key, offset, compact=True)
+                    self.assertEqual(compact, manager.graph_page(self.session, key, offset, compact=True))
+                    self.assertNotIn("details", compact["node"])
+                    self.assertNotIn("finalAnswer", compact)
                 self.assertEqual(manager.sessions, {})
                 self.assertIsNone(manager.saved_graph_page("missing"))
                 with self.assertRaises(KeyError):
@@ -130,3 +134,22 @@ theorem cnf_append {Lit : Type} (eval : Lit → Bool) (f g : List (List Lit)) :
                 saved = manager._load_session_from_db(session.id)
                 self.assertEqual(saved.status, "completed", saved.logs)
                 self.assertTrue(saved.final_answer.startswith(statement + "\n  solve"))
+
+
+class TestAdaptiveBranches(unittest.TestCase):
+    def test_all_distinct_proposals_are_checked_with_their_ideas(self):
+        manager = SearchManager.__new__(SearchManager)
+        header = "theorem t : True := by"
+        node = SearchNode("n", "r", 2, "step", "", "pending", 1, lean_code=header)
+        budget = SearchBudget(max_calls=1)
+        session = SearchSession("s", header, "running", root_id="r", budget=budget, nodes={"n": node}, lean=Mock())
+        manager._generate_tactics = Mock(return_value=[
+            {"idea": f"Approach {i}", "tactic": f"step{i}"} for i in range(10)
+        ] + ["step1"])
+        session.lean.verify.side_effect = [(True, "", "⊢ True")] * 9 + [(False, "unknown tactic", "")]
+        manager._expand_node(session, node)
+        self.assertEqual(len(node.children), 10)
+        self.assertEqual(session.nodes[node.children[8]].name, "Approach 8")
+        rejected = session.nodes[node.children[9]]
+        self.assertEqual((rejected.status, rejected.details), ("rejected", "unknown tactic"))
+        self.assertEqual(session.lean.verify.call_count, 10)

@@ -75,6 +75,7 @@ class SearchNode:
     state_value: float = 0.0
     sketch: str = ""
     tried: List[str] = field(default_factory=list)
+    proposals: list = field(default_factory=list)
 
 
 @dataclass
@@ -87,7 +88,7 @@ class SearchSession:
     root_id: str = ""
     final_answer: str = ""
     lean: Optional[LeanServerProcess] = None
-    beam_width: int = 3
+    beam_width: Optional[int] = None
     control_lock: threading.RLock = field(default_factory=threading.RLock)
     budget: SearchBudget = field(default_factory=SearchBudget)
     report: dict = field(default_factory=dict)
@@ -418,7 +419,7 @@ class SearchManager:
         
         return initial_candidates[:top_k]
 
-    def create_session(self, problem: str, beam_width: int = 3, budget=None, max_attempts=1) -> SearchSession:
+    def create_session(self, problem: str, beam_width: Optional[int] = None, budget=None, max_attempts=1) -> SearchSession:
         session_id = uuid.uuid4().hex
         session = SearchSession(
             id=session_id,
@@ -499,6 +500,15 @@ class SearchManager:
                     session.report["serviceTier"] = service_tier
                 if session.status in {"queued", "paused"}:
                     self._save_session_to_db(session)
+            elif command == "adaptive" and session.status == "paused":
+                was_limited = session.report.get("beamWidth") is not None
+                session.beam_width = session.report["beamWidth"] = None
+                root = session.nodes[session.root_id]
+                if was_limited and root.children:
+                    # Revisit the reviewed theorem once, keeping all existing branches.
+                    session.nodes[root.children[0]].status = "pending"
+                    root.status = "expanded"
+                self._save_session_to_db(session)
             elif command == "pause" and session.status == "running":
                 session.pause_requested.set()
                 session.status = "pausing"
@@ -547,7 +557,7 @@ class SearchManager:
             # A header rejected by Lean cannot be fixed by retrying proof tactics.
             return False
         pending = [n for n in goals if n.status == "pending"]
-        candidates = pending or goals
+        candidates = [n for n in pending if n.proposals] or pending or goals
         anchor = min(candidates, key=lambda n: (n.visits, -n.depth, n.id))
         anchor.status = "pending"
         parent_id = anchor.parent_id
@@ -646,7 +656,7 @@ class SearchManager:
                 if requeue:
                     self._start_worker(session)
 
-    def _generate_tactics(self, session: SearchSession, node: SearchNode) -> List[str]:
+    def _generate_tactics(self, session: SearchSession, node: SearchNode) -> list:
         # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
         # Используем цель как поисковый запрос
         query = node.goal_state.replace('\n', ' ').strip() or node.details
@@ -699,7 +709,9 @@ class SearchManager:
             finally:
                 spare_proposal.reset(token)
 
-        extra = min(provider_slots.extra_capacity(), session.beam_width - 1, session.budget.calls_left() - 1)
+        extra = min(provider_slots.extra_capacity(), session.budget.calls_left() - 1)
+        if session.beam_width is not None:
+            extra = min(extra, session.beam_width - 1)
         if extra <= 0 or self.queue.has_ready_waiter():
             return propose(0)
 
@@ -720,13 +732,23 @@ class SearchManager:
                     continue
                 except (OpenRouterError, BudgetExceeded) as exc:
                     errors.append(exc)
-        merged = dict.fromkeys(t.strip() for row in zip_longest(*batches) for t in row
-                               if isinstance(t, str) and t.strip())
+        merged = [proposal for row in zip_longest(*batches) for proposal in row if proposal is not None]
+        merged = list(self._proposals(merged).values())
         if not merged and errors:
             raise errors[0]
         if errors:
             session.logs.append(_log_entry(f"{len(errors)} proposal request(s) failed; using available tactics.", "warning"))
         return list(merged)
+
+    @staticmethod
+    def _proposals(candidates):
+        """Keep the original proposal and its explanation for each distinct Lean step."""
+        result = {}
+        for proposal in candidates:
+            tactic = proposal.get("tactic") if isinstance(proposal, dict) else proposal
+            if isinstance(tactic, str) and tactic.strip():
+                result.setdefault(tactic.strip(), proposal)
+        return result
 
     def _expand_node(self, session: SearchSession, node: SearchNode) -> None:
         session.logs.append(_log_entry(f"Expanding node: {node.name}", "info"))
@@ -741,13 +763,15 @@ class SearchManager:
         local_tactic = "solve | rfl | assumption | simp | omega | decide"
         local_code = f"{context_code}\n  {local_tactic}"
         local_result = None
-        if not is_root_formalization and node.depth == 1:
+        if not node.proposals and not is_root_formalization and node.depth == 1:
             result = session.lean.verify(local_code, timeout=min(60, session.budget.remaining()))
             if result[0] and not result[2].strip():
                 local_result = result
 
         try:
-            if local_result:
+            if node.proposals:
+                candidates = node.proposals
+            elif local_result:
                 candidates = [local_tactic]
             elif is_root_formalization:
                 if LEAN_HEADER.match(node.details) and node.details.rstrip().endswith(":= by"):
@@ -766,19 +790,22 @@ class SearchManager:
             return
 
         # 2. Проверка кандидатов
-        created_children = False
-        unique_candidates = dict.fromkeys(c.strip() for c in candidates if isinstance(c, str) and c.strip())
-        if not is_root_formalization and not local_result:
-            unique_candidates = [c for c in unique_candidates if c not in node.tried]
-        for candidate in list(unique_candidates)[:session.beam_width]:
+        created_children = any(session.nodes[c].status not in {"failed", "rejected"} for c in node.children)
+        proposals = self._proposals(candidates)
+        eligible = [t for t in proposals if is_root_formalization or local_result or t not in node.tried]
+        node.proposals = [proposals[t] for t in eligible[:session.beam_width]]
+        while node.proposals:
+            proposal = node.proposals[0]
+            candidate = (proposal["tactic"] if isinstance(proposal, dict) else proposal).strip()
+            idea = proposal.get("idea") if isinstance(proposal, dict) else None
+            label = idea.strip()[:180] if isinstance(idea, str) and idea.strip() else candidate[:100]
             if session.stop_event.is_set():
                 return
             if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
                 raise BudgetExceeded("Node limit reached")
-            if not is_root_formalization and not local_result:
-                node.tried.append(candidate)
-                node.tried[:] = node.tried[-12:]
+            session.budget.remaining()
             if re.search(r"\b(sorry|admit)\b", candidate):
+                node.proposals.pop(0)
                 session.logs.append(_log_entry("Skipped candidate containing a proof placeholder.", "warning"))
                 continue
             
@@ -799,7 +826,9 @@ class SearchManager:
             # Проверяем verification_code, но сохраняем storage_code
             success, msg, new_goal_state = local_result or session.lean.verify(verification_code, timeout=min(verify_timeout, session.budget.remaining()))
             
+
             if success and is_root_formalization and not new_goal_state.strip():
+                node.proposals.pop(0)
                 session.logs.append(_log_entry("Header produced no open proof goal.", "warning"))
                 continue
 
@@ -813,6 +842,8 @@ class SearchManager:
                     audited, report = session.lean.audit(storage_code, ancestor.lean_code,
                                                         session.budget.remaining())
                     if not audited:
+                        node.proposals.pop(0)
+                        node.tried.append(candidate)
                         session.logs.append(_log_entry(f"Axiom audit failed: {report}", "warning"))
                         continue
                     session.report.update(statement=ancestor.lean_code, axioms=report)
@@ -823,7 +854,7 @@ class SearchManager:
                     score = evaluate_goal_llm(session.problem, new_goal_state)
 
                 # Обрезаем длинные названия для UI
-                display_name = candidate[:40] + "..." if len(candidate) > 40 else candidate
+                display_name = "Formal statement" if is_root_formalization else label
 
                 child = SearchNode(
                     id=_node_id(),
@@ -870,8 +901,18 @@ class SearchManager:
                     return
             else:
                 # [FIX] Логируем конкретную ошибку от Lean, чтобы видеть причину в UI
+                if not is_root_formalization:
+                    rejected = SearchNode(id=_node_id(), parent_id=node.id, depth=node.depth + 1,
+                                          name=label, details=msg, status="rejected", probability=0,
+                                          lean_code=storage_code)
+                    session.nodes[rejected.id] = rejected
+                    node.children.append(rejected.id)
                 error_preview = msg.replace('\n', ' ')[:200]
                 session.logs.append(_log_entry(f"   -> Compile fail: {error_preview}", "warning"))
+
+            node.proposals.pop(0)
+            if not is_root_formalization and not local_result:
+                node.tried.append(candidate)
 
         # 3. Обновляем статус родителя
         if created_children:
@@ -888,7 +929,7 @@ class SearchManager:
             return None
         node = root
         while node.status == "expanded":
-            children = [session.nodes[cid] for cid in node.children if session.nodes[cid].status != "failed"]
+            children = [session.nodes[cid] for cid in node.children if session.nodes[cid].status not in {"failed", "rejected"}]
             if children:
                 node = max(children, key=lambda child: (self._uct_value(node, child), child.value))
             else:
@@ -899,7 +940,7 @@ class SearchManager:
         return node if node.status in {"pending", "verified"} else None
 
     def _uct_value(self, parent: SearchNode, child: SearchNode, c: float = 1.4) -> float:
-        if child.status == "failed":
+        if child.status in {"failed", "rejected"}:
             return float("-inf")
         if child.visits == 0:
             return float("inf")
@@ -914,27 +955,29 @@ class SearchManager:
             current.value += (value - current.value) / current.visits
             current = session.nodes.get(current.parent_id) if current.parent_id else None
 
-    def graph_page(self, session, node_id=None, offset=0):
+    def graph_page(self, session, node_id=None, offset=0, compact=False):
         node = session.nodes[node_id or session.root_id]
         size = GRAPH_PAGE_SIZE
         offset = self._graph_offset(offset, len(node.children))
         def summary(item):
             return {"id": item.id, "name": item.name, "status": item.status,
                     "childCount": len(item.children), "probability": item.probability}
-        return {
-            "sessionId": session.id, "status": session.status, "root": session.root_id,
-            "parent": node.parent_id, "offset": offset, "pageSize": size,
-            "node": {**summary(node), "details": node.details, "leanCode": node.lean_code},
-            "children": [summary(session.nodes[key]) for key in node.children[offset:offset + size]],
-            "logs": session.logs[-40:], "finalAnswer": session.final_answer, "report": session.report,
-        }
+        page = dict(root=session.root_id, parent=node.parent_id, offset=offset, pageSize=size,
+                    node=summary(node), children=[summary(session.nodes[key])
+                    for key in node.children[offset:offset + size]])
+        if not compact:
+            page["node"].update(details=node.details, leanCode=node.lean_code)
+            page.update(sessionId=session.id, status=session.status, logs=session.logs[-40:],
+                        finalAnswer=session.final_answer, report=session.report)
+        return page
 
-    def saved_graph_page(self, session_id, node_id=None, offset=0):
+    def saved_graph_page(self, session_id, node_id=None, offset=0, compact=False):
         """Read a branch without hydrating a historical SearchSession in Python."""
         with closing(sqlite3.connect(DB_PATH)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
-            row = conn.execute("""SELECT status, final_answer, metadata, graph_logs FROM sessions
+            metadata = "status" if compact else "status, final_answer, metadata, graph_logs"
+            row = conn.execute(f"""SELECT {metadata} FROM sessions
                                   WHERE id=?""", (session_id,)).fetchone()
             if row is None:
                 return None
@@ -943,9 +986,10 @@ class SearchManager:
             if root is None:
                 # Legacy snapshots have one JSON column. Project just the requested
                 # records inside SQLite; browsing them never fills the session cache.
-                return self._legacy_graph_page(conn, session_id, node_id, offset, row)
+                return self._legacy_graph_page(conn, session_id, node_id, offset, row, compact)
             fields = "id, name, status, probability, childCount"
-            node = conn.execute(f"""SELECT {fields}, details, leanCode, parent FROM graph_nodes
+            detail_fields = "" if compact else ", details, leanCode"
+            node = conn.execute(f"""SELECT {fields}{detail_fields}, parent FROM graph_nodes
                                     WHERE session_id=? AND id=?""",
                                 (session_id, node_id or root[0])).fetchone()
             if node is None:
@@ -955,13 +999,13 @@ class SearchManager:
                 WHERE session_id=? AND parent=? AND position>=? ORDER BY position LIMIT ?""",
                 (session_id, node["id"], offset, GRAPH_PAGE_SIZE))
             return self._saved_page(conn, session_id, row, root[0], dict(node),
-                                    [dict(child) for child in children], offset)
+                                    [dict(child) for child in children], offset, compact)
 
     @staticmethod
     def _graph_offset(offset, count):
         return min(max(0, offset), max(0, (count - 1) // GRAPH_PAGE_SIZE * GRAPH_PAGE_SIZE))
 
-    def _legacy_graph_page(self, conn, session_id, node_id, offset, row):
+    def _legacy_graph_page(self, conn, session_id, node_id, offset, row, compact):
         root = conn.execute("""SELECT j.key FROM sessions s, json_each(s.tree_data) j
             WHERE s.id=? AND json_extract(j.value,'$.parent_id') IS NULL LIMIT 1""",
             (session_id,)).fetchone()
@@ -972,8 +1016,9 @@ class SearchManager:
                 json_extract(n,'$.status') AS status, json_extract(n,'$.probability') AS probability,
                 json_array_length(n,'$.children') AS childCount"""
             if details:
-                fields += """, json_extract(n,'$.details') AS details,
-                    json_extract(n,'$.lean_code') AS leanCode, json_extract(n,'$.parent_id') AS parent"""
+                fields += ", json_extract(n,'$.parent_id') AS parent"
+                if not compact:
+                    fields += ", json_extract(n,'$.details') AS details, json_extract(n,'$.lean_code') AS leanCode"
             result = conn.execute(f"""WITH selected(n) AS MATERIALIZED
                 (SELECT json_extract(tree_data, ?) FROM sessions WHERE id=?)
                 SELECT {fields} FROM selected WHERE n IS NOT NULL""",
@@ -988,8 +1033,8 @@ class SearchManager:
             WHERE s.id=? LIMIT ? OFFSET ?""",
             ('$.' + json.dumps(key) + '.children', session_id, GRAPH_PAGE_SIZE, offset))
         children = [record(child[0]) for child in keys]
-        page = self._saved_page(conn, session_id, row, root[0], node, children, offset)
-        if row["status"] == "completed" and not page["report"].get("proofNode"):
+        page = self._saved_page(conn, session_id, row, root[0], node, children, offset, compact)
+        if not compact and row["status"] == "completed" and not page["report"].get("proofNode"):
             proof = conn.execute("""SELECT j.key FROM sessions s, json_each(s.tree_data) j
                 WHERE s.id=? AND json_extract(j.value,'$.status')='verified' LIMIT 1""",
                 (session_id,)).fetchone()
@@ -997,7 +1042,10 @@ class SearchManager:
                 page["report"]["proofNode"] = proof[0]
         return page
 
-    def _saved_page(self, conn, session_id, row, root, node, children, offset):
+    def _saved_page(self, conn, session_id, row, root, node, children, offset, compact):
+        if compact:
+            return dict(root=root, parent=node.pop("parent"), offset=offset, pageSize=GRAPH_PAGE_SIZE,
+                        node=node, children=children)
         if row["graph_logs"] is not None:
             logs = json.loads(row["graph_logs"])
         else:

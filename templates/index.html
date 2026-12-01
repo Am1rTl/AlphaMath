@@ -32,7 +32,7 @@
         <a href="/settings">Settings</a>
         <div id="status-indicator">STATUS: READY</div>
         <div id="phase-indicator">PHASE: idle</div>
-        <div id="beam-indicator">BEAM_WIDTH: 3</div>
+        <div id="beam-indicator">ADAPTIVE BRANCHING</div>
       </div>
     </header>
 
@@ -72,17 +72,12 @@
 
       <section class="dashboard">
         <div class="panel tree-panel">
-          <div class="panel-header">Parallel Beam Search</div>
+          <div class="panel-header">Proof tree</div>
           <nav id="tree-controls" aria-label="Proof tree navigation">
-            <button id="tree-parent" disabled>Parent</button>
-            <button id="tree-prev" disabled>Previous</button>
             <span id="tree-range" aria-live="polite"></span>
-            <button id="tree-next" disabled>Next</button>
-            <button id="tree-proof" hidden>Verified proof</button>
+            <button id="tree-proof" hidden>Inspect verified proof</button>
           </nav>
-          <div id="tree-wrapper">
-            <svg id="tree-canvas"></svg>
-          </div>
+          <div id="tree-wrapper" aria-label="Proof branches"></div>
         </div>
 
         <div class="panel inspector-panel">

@@ -1,0 +1,13 @@
+import MathProject.Koblitz
+
+theorem Koblitz.refined_koblitz_conjecture
+    -- Qualitative Koblitz conjecture over ℚ at t = 1 (Zywina, Conjecture 2.2).
+    -- GoodPrime means p is prime, p > 3 and p does not divide 4*a^3 + 27*b^2.
+    -- pointCount is one plus the number of affine solutions in (ZMod p)^2.
+    -- Admissibility gives unbounded good primes with pointCount coprime to each fixed m ≥ 2.
+    (a b : ℤ)
+    (h_curve : Koblitz.discriminant a b ≠ 0)
+    (h_admissible : Koblitz.NoCongruenceObstruction a b) :
+    ∀ B : ℕ, ∃ p : ℕ,
+      B < p ∧ Koblitz.GoodPrime a b p ∧
+      Nat.Prime (Koblitz.pointCount a b p) := by
