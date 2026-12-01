@@ -244,10 +244,18 @@ body:has(.sidebar[open]) { overflow: hidden; }
 .node-info pre, .logs { overflow: auto; border: 1px solid #d9e1db; border-radius: 7px; background: #f6f8f4; }
 .node-info pre { max-height: 16rem; padding: .75rem; margin: .6rem 0 0; font-size: .8rem; line-height: 1.52; }
 #node-title { margin: 0 0 .45rem; line-height: 1.45; font-size: .96rem; overflow-wrap: anywhere; }
+#node-title.tactic-title, #step-code { white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; }
+#node-title.tactic-title { font-family: var(--mono); font-weight: 500; max-height: 16rem; overflow: auto; }
+#step-panel { margin-top: .65rem; }
+
 .badge { display: inline-block; font: .7rem/1.4 var(--mono); padding: .12rem .45rem; background: #e4eee8; color: #38594e; border-radius: 4px; }
 .small { margin: .9rem 0 .3rem; }
-.logs { max-height: 24rem; overscroll-behavior: contain; }
-.logs:empty { display: none; }
+.logs {
+  position: relative; height: clamp(11rem, 32vh, 20rem); contain: strict;
+  overscroll-behavior: contain; scrollbar-gutter: stable; overflow-anchor: none;
+}
+.logs:empty::before { content: "Waiting for solver events…"; display: block; padding: .65rem; color: var(--muted); font-size: .8rem; }
+#phase-indicator { max-height: 3.2em; overflow-y: auto; }
 .log-entry { padding: .5rem .65rem; border-left: 3px solid #aeb9af; font: .75rem/1.5 var(--mono); overflow-wrap: anywhere; }
 .log-entry + .log-entry { border-top: 1px solid #dde4de; }
 .log-entry.system { border-left-color: #5282ae; }
@@ -283,3 +291,13 @@ body:has(.sidebar[open]) { overflow: hidden; }
 .math-reading:not([hidden]) + #statement-code > summary { display: list-item; padding: .5rem .75rem; cursor: pointer; color: var(--muted); font: 600 .8rem/1.5 var(--mono); }
 .math-reading:not([hidden]) + #statement-code .input-group { padding: .1rem .7rem .7rem; }
 .math-reading:not([hidden]) + #statement-code .input-group label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+#request-limit-form { display: grid; gap: .35rem; margin-top: 1rem; }
+.request-limit-controls { display: flex; align-items: stretch; gap: .45rem; }
+#request-limit, .request-limit-controls button { min-height: 36px; border: 1px solid #bdc9c4;
+  border-radius: 6px; background: #fafbf8; color: var(--text); font: inherit; font-size: .84rem; padding: .45rem .6rem; }
+#request-limit { min-width: 0; width: 5.5rem; }
+.request-limit-controls button { font-weight: 600; color: var(--accent); cursor: pointer; }
+.request-limit-controls button:disabled { opacity: .48; cursor: default; }
+#request-limit-form small { font-size: .74rem; color: var(--muted); line-height: 1.4; }
+#request-limit-feedback:empty { display: none; }

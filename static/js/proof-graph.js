@@ -1,4 +1,4 @@
-// Lay out the open branches once per tree change. Scrolling paints a viewport-sized canvas.
+// One viewport-sized canvas serves the full overview and the scrollable detail scale.
 const LEAF_GAP = 38;
 const MARGIN = 28;
 const statuses = {
@@ -14,6 +14,14 @@ export class ProofGraph {
     this.canvas = this.space.querySelector("canvas");
     this.context = this.canvas.getContext("2d");
     this.caption = document.getElementById("graph-caption");
+    this.count = document.getElementById("graph-count");
+    this.fit = document.getElementById("graph-fit");
+    this.detail = document.getElementById("graph-detail");
+    this.fit.onclick = () => this.setScale(false);
+    this.detail.onclick = () => this.setScale(true);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) this.queueLoad();
+    });
     viewport.addEventListener("scroll", () => this.schedule(), {passive: true});
     new ResizeObserver(() => this.schedule()).observe(viewport);
     this.canvas.addEventListener("pointermove", e => {
@@ -29,46 +37,156 @@ export class ProofGraph {
     });
     this.canvas.addEventListener("click", e => {
       const point = this.hit(e);
-      if (point) this.inspect(point.id, point.index);
+      if (point) this.inspect(point.id);
     });
     viewport.addEventListener("keydown", e => this.keydown(e));
   }
 
-  reset() {
+  reset(session) {
+    this.controller?.abort();
+    clearTimeout(this.timer);
+    this.timer = null;
+    this.controller = new AbortController();
+    this.session = session;
+    this.records = new Map();
+    this.loaded = this.refreshOffset = 0;
+    this.total = this.sessionStatus = null;
+    this.more = true;
+    this.busy = this.sweep = this.refreshDue = false;
+    this.nextRefresh = 0;
     this.points = [];
     this.byId = new Map();
     this.visible = [];
     this.maxDepth = this.lastLeaf = 0;
     this.selected = this.hover = this.cursor = null;
-    this.viewport.scrollTo(0, 0);
+    this.setScale(false);
+    this.count.textContent = "";
+  }
+
+  setScale(detailed) {
+    this.detailed = detailed;
+    this.fit.setAttribute("aria-pressed", String(!detailed));
+    this.detail.setAttribute("aria-pressed", String(detailed));
+    this.centerAfterPaint = detailed;
+    if (!detailed) this.viewport.scrollTo(0, 0);
     this.schedule();
   }
 
-  update(rows, nodes, selected) {
-    this.points = [];
-    this.byId = new Map();
-    this.maxDepth = 0;
-    for (const [index, row] of rows.entries()) {
-      if (row.more) continue;
-      const item = nodes.get(row.id);
-      const point = {id: item.id, name: item.name, status: item.status, depth: row.depth, index,
-                     parent: this.byId.get(item.parent), children: [], order: this.points.length};
-      this.points.push(point);
-      this.byId.set(point.id, point);
-      point.parent?.children.push(point);
-      this.maxDepth = Math.max(this.maxDepth, row.depth);
+  observe(data) {
+    const active = ["running", "queued", "pausing"].includes(data.status);
+    if (this.sessionStatus && this.sessionStatus !== data.status && !active) {
+      this.sweep = true;
+      this.refreshOffset = 0;
     }
+    this.sessionStatus = data.status;
+    if (Number.isSafeInteger(data.report?.totalNodes)) {
+      this.total = data.report.totalNodes;
+      if (this.total > this.loaded) this.more = true;
+    }
+    if (this.selected !== data.node.id) {
+      this.selected = data.node.id;
+      this.cursor = null;
+      this.schedule();
+    }
+    this.tick();
+  }
+
+  tick() {
+    if (["running", "queued", "pausing"].includes(this.sessionStatus) &&
+        performance.now() >= this.nextRefresh) this.refreshDue = true;
+    this.queueLoad();
+  }
+
+  queueLoad(delay = 0) {
+    if (!this.sessionStatus || this.busy || this.timer !== null || document.hidden) return;
+    if (!this.more && !this.sweep && !this.refreshDue) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.load();
+    }, delay);
+  }
+
+  async load() {
+    if (document.hidden) return;
+    const guard = this.controller;
+    this.busy = true;
+    const append = this.more;
+    const offset = append ? this.loaded : this.refreshOffset;
+    let delay = 160;
+    try {
+      const response = await fetch(`/api/session/${this.session}/graph?view=overview&offset=${offset}`,
+                                   {signal: guard.signal, cache: "no-store"});
+      if (!response.ok) throw new Error("Cannot load graph");
+      const data = await response.json();
+      if (guard !== this.controller) return;
+      let changed = false;
+      for (const item of data.nodes) {
+        const previous = this.records.get(item.id);
+        if (!previous || previous.name !== item.name || previous.status !== item.status || previous.parent !== item.parent) {
+          this.records.set(item.id, item);
+          changed = true;
+        }
+      }
+      if (append) {
+        this.loaded = offset + data.nodes.length;
+        this.more = data.nextOffset !== null;
+        if (!this.more) {
+          this.refreshDue = false;
+          this.nextRefresh = performance.now() + 5000;
+        }
+      } else {
+        this.refreshDue = false;
+        this.refreshOffset = data.nextOffset ?? 0;
+        if (!this.refreshOffset) this.sweep = false;
+        this.nextRefresh = performance.now() + 5000;
+      }
+      // For large archives, avoid recomputing the full layout after every page.
+      if ((changed && !append) || this.points.length < this.records.size &&
+          (!this.more || this.records.size >= this.points.length * 1.4)) this.layout();
+      const total = Math.max(this.total || 0, this.loaded);
+      this.count.textContent = this.more
+        ? `${this.loaded}${this.total ? " / " + total : ""} nodes loaded…` : `${this.loaded} nodes in graph`;
+    } catch (error) {
+      if (guard === this.controller && !guard.signal.aborted) {
+        this.count.textContent = "Graph load interrupted. Retrying…";
+        delay = 3500;
+      }
+    } finally {
+      if (guard === this.controller) {
+        this.busy = false;
+        this.queueLoad(delay);
+      }
+    }
+  }
+
+  layout() {
+    const byId = new Map();
+    for (const item of this.records.values()) byId.set(item.id, {...item, children: []});
+    const roots = [];
+    for (const point of byId.values()) {
+      if (!point.parent) roots.push(point);
+      point.parent = byId.get(point.parent);
+      point.parent?.children.push(point);
+    }
+    this.byId = byId;
+    this.points = [];
+    this.maxDepth = 0;
+    const stack = roots.reverse();
     let leaf = 0;
-    for (const point of this.points) {
+    while (stack.length) {
+      const point = stack.pop();
+      point.depth = point.parent ? point.parent.depth + 1 : 0;
+      point.order = this.points.length;
+      this.points.push(point);
+      this.maxDepth = Math.max(this.maxDepth, point.depth);
       if (!point.children.length) point.row = leaf++;
+      for (let i = point.children.length - 1; i >= 0; i--) stack.push(point.children[i]);
     }
     this.lastLeaf = Math.max(0, leaf - 1);
     for (let i = this.points.length - 1; i >= 0; i--) {
       const point = this.points[i];
       if (point.children.length) point.row = (point.children[0].row + point.children.at(-1).row) / 2;
     }
-    if (selected !== this.selected) this.cursor = null;
-    this.selected = selected;
     this.schedule();
   }
 
@@ -81,7 +199,12 @@ export class ProofGraph {
     const rect = this.canvas.getBoundingClientRect();
     const x = event.clientX - rect.left;
     const y = event.clientY - rect.top;
-    return this.visible.find(p => Math.hypot(p.x - x, p.y - y) <= 13);
+    let nearest, distance = 13;
+    for (const p of this.visible) {
+      const d = Math.hypot(p.x - x, p.y - y);
+      if (d < distance) { distance = d; nearest = p; }
+    }
+    return nearest;
   }
 
   keydown(event) {
@@ -89,11 +212,13 @@ export class ProofGraph {
     if (!point) return;
     let next;
     switch (event.key) {
+      case "Home": next = this.points[0]; break;
+      case "End": next = this.points.at(-1); break;
       case "ArrowUp": next = this.points[point.order - 1]; break;
       case "ArrowDown": next = this.points[point.order + 1]; break;
       case "ArrowLeft": next = point.parent; break;
       case "ArrowRight": next = point.children[0]; break;
-      case "Enter": event.preventDefault(); this.inspect(point.id, point.index); return;
+      case "Enter": event.preventDefault(); this.inspect(point.id); return;
       default: return;
     }
     event.preventDefault();
@@ -101,7 +226,7 @@ export class ProofGraph {
     this.cursor = next.id;
     this.hover = null;
     this.viewport.scrollTo(next.depth * this.dx + this.left - this.viewport.clientWidth / 2,
-                           next.row * LEAF_GAP + this.top - this.viewport.clientHeight / 2);
+                           next.row * this.dy + this.top - this.viewport.clientHeight / 2);
     this.schedule();
   }
 
@@ -111,11 +236,19 @@ export class ProofGraph {
     const width = this.viewport.clientWidth, height = this.viewport.clientHeight;
     if (!width || !height) return;
     const labelWidth = Math.min(145, Math.floor(width / 4));
-    this.dx = Math.max(72, Math.min(160, (width - MARGIN - labelWidth) / Math.max(1, this.maxDepth)));
+    const fitDx = (width - MARGIN - labelWidth) / Math.max(1, this.maxDepth);
+    this.dx = this.detailed ? Math.max(100, Math.min(160, fitDx)) : Math.min(160, fitDx);
+    this.dy = this.detailed ? LEAF_GAP : Math.min(LEAF_GAP, (height - 2 * MARGIN) / Math.max(1, this.lastLeaf));
     this.left = Math.max(MARGIN, (width - labelWidth - this.maxDepth * this.dx) / 2);
-    this.top = Math.max(MARGIN, (height - this.lastLeaf * LEAF_GAP) / 2);
-    this.space.style.width = Math.ceil(this.maxDepth * this.dx + this.left + labelWidth) + "px";
-    this.space.style.height = Math.ceil(this.lastLeaf * LEAF_GAP + this.top + MARGIN) + "px";
+    this.top = Math.max(MARGIN, (height - this.lastLeaf * this.dy) / 2);
+    this.space.style.width = this.detailed ? Math.ceil(this.maxDepth * this.dx + this.left + labelWidth) + "px" : "100%";
+    this.space.style.height = this.detailed ? Math.ceil(this.lastLeaf * this.dy + this.top + MARGIN) + "px" : "100%";
+    if (this.centerAfterPaint) {
+      this.centerAfterPaint = false;
+      const focus = this.byId.get(this.cursor) || this.byId.get(this.selected);
+      if (focus) this.viewport.scrollTo(this.left + focus.depth * this.dx - width / 2,
+                                       this.top + focus.row * this.dy - height / 2);
+    }
     const scale = Math.min(window.devicePixelRatio || 1, 2);
     const cw = Math.round(width * scale), ch = Math.round(height * scale);
     if (this.canvas.width !== cw || this.canvas.height !== ch) {
@@ -132,7 +265,7 @@ export class ProofGraph {
     for (let node = focus; node; node = node.parent) path.add(node.id);
     for (const point of this.points) {
       point.x = this.left + point.depth * this.dx - this.viewport.scrollLeft;
-      point.y = this.top + point.row * LEAF_GAP - this.viewport.scrollTop;
+      point.y = this.top + point.row * this.dy - this.viewport.scrollTop;
       if (point.x >= -14 && point.x <= width + 14 && point.y >= -14 && point.y <= height + 14) {
         this.visible.push(point);
       }
@@ -150,7 +283,7 @@ export class ProofGraph {
     for (const point of this.visible) {
       const active = point.id === focus?.id || point.id === this.selected;
       ctx.beginPath();
-      ctx.arc(point.x, point.y, active ? 7 : 5, 0, 2 * Math.PI);
+      ctx.arc(point.x, point.y, active ? 7 : Math.min(5, Math.max(1.3, this.dy / 3)), 0, 2 * Math.PI);
       ctx.fillStyle = statuses[point.status]?.[1] || "#98a7be";
       ctx.fill();
       if (active) {
@@ -161,7 +294,7 @@ export class ProofGraph {
         ctx.stroke();
       }
       const limit = Math.max(0, Math.min(width - point.x - 12, point.children.length ? this.dx - 26 : labelWidth - 10));
-      if (limit < 24) continue;
+      if (limit < 24 || (!active && this.dy < 16)) continue;
       ctx.font = "11px system-ui, sans-serif";
       let text = point.name.replace(/\s+/g, " ").slice(0, 60);
       if (ctx.measureText(text).width > limit) {

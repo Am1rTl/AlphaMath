@@ -13,10 +13,13 @@ export class ProofTree {
     viewport.append(this.surface);
     viewport.addEventListener("scroll", () => this.schedulePaint(), {passive: true});
     new ResizeObserver(() => this.schedulePaint()).observe(viewport);
-    this.graph = new ProofGraph(document.getElementById("graph-viewport"), (id, index) => {
-      const top = index * ROW_HEIGHT;
-      if (top < viewport.scrollTop || top + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight) {
-        viewport.scrollTop = Math.max(0, top - viewport.clientHeight / 2);
+    this.graph = new ProofGraph(document.getElementById("graph-viewport"), id => {
+      const row = this.rows.findIndex(row => row.id === id && !row.more);
+      if (row >= 0) {
+        const top = row * ROW_HEIGHT;
+        if (top < viewport.scrollTop || top + ROW_HEIGHT > viewport.scrollTop + viewport.clientHeight) {
+          viewport.scrollTop = Math.max(0, top - viewport.clientHeight / 2);
+        }
       }
       this.select(id);
     });
@@ -36,7 +39,7 @@ export class ProofTree {
     this.rotation = 0;
     this.rows = [];
     this.root = this.selected = null;
-    this.graph.reset();
+    this.graph.reset(session);
     this.pageSize = 8;
     this.totalNodes = null;
     this.viewport.scrollTop = 0;
@@ -89,6 +92,7 @@ export class ProofTree {
   }
 
   observe(data) {
+    this.graph.observe(data);
     const changed = this.merge(data);
     const selected = this.selected !== data.node.id;
     this.selected = data.node.id;
@@ -132,6 +136,7 @@ export class ProofTree {
   }
 
   tick() {
+    this.graph.tick();
     this.next();
     if (this.busy || !this.rows.length) return;
     // Refresh one expanded branch page per poll, including leaves whose parent can grow.
@@ -182,7 +187,6 @@ export class ProofTree {
       }
     }
     this.rows = rows;
-    this.graph.update(rows, this.nodes, this.selected);
     this.surface.style.minWidth = Math.max(260, 210 + maxDepth * 17) + "px";
     this.surface.style.height = rows.length * ROW_HEIGHT + "px";
     document.getElementById("tree-range").textContent =

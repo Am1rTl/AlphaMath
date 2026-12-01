@@ -69,6 +69,25 @@ class TestParallelTactics(unittest.TestCase):
                     spare_proposal.reset(token)
             self.assertTrue(future.result(timeout=2))
 
+    def test_lowering_live_limit_keeps_running_calls_and_holds_next_request(self):
+        slots = GenerationSlots(2)
+        entered = threading.Event()
+
+        def request():
+            with slots.slot():
+                entered.set()
+                return slots.snapshot()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with slots.slot():
+                with slots.slot():
+                    slots.resize(1)
+                    self.assertEqual(slots.snapshot(), {"active": 2, "limit": 1})
+                    future = pool.submit(request)
+                self.assertEqual(slots.snapshot(), {"active": 1, "limit": 1})
+                self.assertFalse(entered.wait(.05))
+            self.assertEqual(future.result(timeout=2), {"active": 1, "limit": 1})
+
     def test_accounting_under_concurrent_attempts(self):
         budget = SearchBudget(max_calls=5)
         def account(_):

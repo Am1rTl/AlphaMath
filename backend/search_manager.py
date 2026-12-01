@@ -41,6 +41,7 @@ from llm_prompts import (
 )
 
 GRAPH_PAGE_SIZE = 8
+OVERVIEW_PAGE_SIZE = 128
 MAX_REPAIR_ATTEMPTS = 2
 LEAN_HEADER = re.compile(r"(?:import [\w.]+[ \t]*\n\s*)*(?:theorem|lemma|example)\s")
 DECLARATION_NAME = re.compile(r"^\s*(?:theorem|lemma)\s+([^\s(:{\[]+)", re.MULTILINE)
@@ -73,6 +74,23 @@ def _goal_progress(previous: str, current: str) -> float:
     return 0.75 if 0 < current_goals < previous_goals else 0.5
 
 
+def _inspector_step(name, code, parent_code):
+    """Recover one exact tactic from cumulative sources, including old 40-character labels."""
+    step = ""
+    if code and parent_code and code.startswith(parent_code + "\n"):
+        added = code[len(parent_code) + 1:]
+        step = "\n".join(line.removeprefix("  ") for line in added.split("\n"))
+    label_prefix = name.removesuffix("...").removesuffix("…")
+    shortened = name != label_prefix or len(name) == 100
+    if step and (step == name or (shortened and label_prefix and step.startswith(label_prefix))):
+        description = ""
+    elif parent_code == "" and code and label_prefix and code.startswith(label_prefix):
+        description = "Formal statement"
+    else:
+        description = name
+    return {"description": description, "stepCode": step}
+
+
 @dataclass
 class SearchNode:
     id: str
@@ -101,6 +119,7 @@ class SearchSession:
     logs: List[Dict[str, str]] = field(default_factory=list)
     nodes: Dict[str, SearchNode] = field(default_factory=dict)
     root_id: str = ""
+    overview_ids: list = field(default_factory=list, init=False, repr=False)
     final_answer: str = ""
     lean: Optional[LeanServerProcess] = None
     beam_width: Optional[int] = None
@@ -160,6 +179,7 @@ class SearchManager:
             """)
             conn.execute("""CREATE INDEX IF NOT EXISTS graph_children
                             ON graph_nodes(session_id, parent, position)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS graph_session_order ON graph_nodes(session_id)")
             conn.execute("CREATE TABLE IF NOT EXISTS search_settings (id INTEGER PRIMARY KEY, config TEXT NOT NULL)")
             conn.commit()
 
@@ -932,7 +952,7 @@ class SearchManager:
                 return
             candidate = proposal["tactic"]
             idea = proposal.get("idea")
-            label = idea.strip()[:180] if isinstance(idea, str) and idea.strip() else candidate[:100]
+            label = idea.strip() if isinstance(idea, str) and idea.strip() else candidate
             success, msg, new_goal_state = self._check_with_retry(
                 session, node, "check", verify_timeout,
                 lambda timeout: session.lean.verify(verification_code, timeout=timeout), initial)
@@ -969,7 +989,6 @@ class SearchManager:
                 
                 score = _goal_progress(node.goal_state, new_goal_state)
 
-                # Обрезаем длинные названия для UI
                 display_name = "Formal statement" if is_root_formalization else label
 
                 child = SearchNode(
@@ -990,7 +1009,7 @@ class SearchManager:
                 node.children.append(child.id)
                 
                 step_type = "Formalization" if is_root_formalization else "Tactic"
-                session.logs.append(_log_entry(f"   -> {step_type} OK: {display_name}", "info"))
+                session.logs.append(_log_entry(f"   -> {step_type} OK: {display_name[:180]}", "info"))
                 
                 if is_complete:
                     session.report["proofNode"] = child.id
@@ -1075,12 +1094,47 @@ class SearchManager:
             current.value += (value - current.value) / current.visits
             current = session.nodes.get(current.parent_id) if current.parent_id else None
 
+    def graph_overview(self, session_id, offset):
+        """Page the append-ordered topology without loading inspector data."""
+        if not 0 <= offset < 2 ** 63:
+            raise ValueError("Invalid overview offset")
+        session = self.sessions.get(session_id)
+        if session is not None:
+            # Slicing a cached list avoids walking all preceding dictionary keys per page.
+            ids = session.overview_ids
+            if len(ids) != len(session.nodes):
+                ids = list(session.nodes)
+                session.overview_ids = ids
+            nodes = []
+            for key in ids[offset:offset + OVERVIEW_PAGE_SIZE]:
+                node = session.nodes[key]
+                nodes.append(dict(id=key, parent=node.parent_id, name=node.name[:180], status=node.status))
+            more = offset + len(nodes) < len(ids)
+        else:
+            with closing(sqlite3.connect(DB_PATH)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                if not conn.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone():
+                    return None
+                if conn.execute("SELECT 1 FROM graph_nodes WHERE session_id=? LIMIT 1", (session_id,)).fetchone():
+                    # Checkpoints insert graph_nodes in the original dictionary order.
+                    query = """SELECT id, parent, substr(name,1,180) AS name, status FROM graph_nodes
+                        WHERE session_id=? ORDER BY rowid LIMIT ? OFFSET ?"""
+                else:
+                    query = """SELECT j.key AS id, json_extract(j.value,'$.parent_id') AS parent,
+                        substr(json_extract(j.value,'$.name'),1,180) AS name, json_extract(j.value,'$.status') AS status
+                        FROM sessions s, json_each(s.tree_data) j WHERE s.id=? LIMIT ? OFFSET ?"""
+                rows = conn.execute(query, (session_id, OVERVIEW_PAGE_SIZE + 1, offset)).fetchall()
+                more = len(rows) > OVERVIEW_PAGE_SIZE
+                nodes = [dict(row) for row in rows[:OVERVIEW_PAGE_SIZE]]
+        return {"nodes": nodes, "nextOffset": offset + len(nodes) if more else None}
+
     def graph_page(self, session, node_id=None, offset=0, compact=False):
         node = session.nodes[node_id or session.root_id]
         size = GRAPH_PAGE_SIZE
         offset = self._graph_offset(offset, len(node.children))
         def summary(item):
-            return {"id": item.id, "name": item.name, "status": item.status,
+            return {"id": item.id, "name": item.name[:180], "status": item.status,
                     "childCount": len(item.children), "probability": item.probability}
         page = dict(root=session.root_id, parent=node.parent_id, offset=offset, pageSize=size,
                     node=summary(node), children=[summary(session.nodes[key])
@@ -1088,7 +1142,9 @@ class SearchManager:
         if not compact:
             if node.id == session.root_id:
                 page["problem"] = session.problem
-            page["node"].update(details=node.details, leanCode=node.lean_code)
+            parent_code = session.nodes[node.parent_id].lean_code if node.parent_id else None
+            page["node"].update(details=node.details, leanCode=node.lean_code,
+                                **_inspector_step(node.name, node.lean_code, parent_code))
             page.update(sessionId=session.id, status=session.status, logs=session.logs[-40:],
                         finalAnswer=session.final_answer, report={**session.report, "totalNodes": len(session.nodes)})
         return page
@@ -1109,13 +1165,18 @@ class SearchManager:
                 # Legacy snapshots have one JSON column. Project just the requested
                 # records inside SQLite; browsing them never fills the session cache.
                 return self._legacy_graph_page(conn, session_id, node_id, offset, row, compact)
-            fields = "id, name, status, probability, childCount"
-            detail_fields = "" if compact else ", details, leanCode"
+            fields = "id, substr(name, 1, 180) AS name, status, probability, childCount"
+            detail_fields = "" if compact else ", details, leanCode, name AS fullName"
             node = conn.execute(f"""SELECT {fields}{detail_fields}, parent FROM graph_nodes
                                     WHERE session_id=? AND id=?""",
                                 (session_id, node_id or root[0])).fetchone()
             if node is None:
                 raise KeyError(node_id)
+            node = dict(node)
+            if not compact:
+                parent = conn.execute("SELECT leanCode FROM graph_nodes WHERE session_id=? AND id=?",
+                                      (session_id, node["parent"])).fetchone() if node["parent"] else None
+                node.update(_inspector_step(node.pop("fullName"), node["leanCode"], parent[0] if parent else None))
             offset = self._graph_offset(offset, node["childCount"])
             children = conn.execute(f"""SELECT {fields} FROM graph_nodes
                 WHERE session_id=? AND parent=? AND position>=? ORDER BY position LIMIT ?""",
@@ -1134,13 +1195,14 @@ class SearchManager:
         if root is None:
             raise KeyError(node_id)
         def record(key, details=False):
-            fields = """json_extract(n,'$.id') AS id, json_extract(n,'$.name') AS name,
+            fields = """json_extract(n,'$.id') AS id, substr(json_extract(n,'$.name'), 1, 180) AS name,
                 json_extract(n,'$.status') AS status, json_extract(n,'$.probability') AS probability,
                 json_array_length(n,'$.children') AS childCount"""
             if details:
                 fields += ", json_extract(n,'$.parent_id') AS parent"
                 if not compact:
-                    fields += ", json_extract(n,'$.details') AS details, json_extract(n,'$.lean_code') AS leanCode"
+                    fields += """, json_extract(n,'$.details') AS details, json_extract(n,'$.lean_code') AS leanCode,
+                                  json_extract(n,'$.name') AS fullName"""
             result = conn.execute(f"""WITH selected(n) AS MATERIALIZED
                 (SELECT json_extract(tree_data, ?) FROM sessions WHERE id=?)
                 SELECT {fields} FROM selected WHERE n IS NOT NULL""",
@@ -1150,6 +1212,13 @@ class SearchManager:
             return dict(result)
         key = node_id or root[0]
         node = record(key, details=True)
+        if not compact:
+            parent_code = None
+            if node["parent"]:
+                path = '$.' + json.dumps(node["parent"]) + '.lean_code'
+                parent_code = conn.execute("SELECT json_extract(tree_data, ?) FROM sessions WHERE id=?",
+                                           (path, session_id)).fetchone()[0]
+            node.update(_inspector_step(node.pop("fullName"), node["leanCode"], parent_code))
         offset = self._graph_offset(offset, node["childCount"])
         keys = conn.execute("""SELECT j.value FROM sessions s, json_each(s.tree_data, ?) j
             WHERE s.id=? LIMIT ? OFFSET ?""",

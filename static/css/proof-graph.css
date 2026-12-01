@@ -19,3 +19,9 @@
 #graph-caption { margin-top: .55rem; font-size: .76rem; color: #adc1d9; min-height: 1rem;
   text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 @media (max-width: 720px) { #graph-viewport { height: 280px; } }
+
+.graph-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: .4rem; margin-bottom: .5rem; color: #b4c6d6; font-size: .75rem; }
+.graph-controls button { border: 1px solid #405669; border-radius: .3rem; padding: .3rem .55rem;
+  color: #c8d6e5; background: transparent; cursor: pointer; font: inherit; }
+.graph-controls button[aria-pressed="true"] { background: #25475a; color: white; border-color: #518a99; }

@@ -153,7 +153,8 @@ def health() -> Any:
 @app.route("/", methods=["GET"])
 def index() -> Any:
     return render_template("index.html", model=default_model(), reasoning_efforts=REASONING_EFFORTS,
-                           service_tiers=SERVICE_TIERS, active_search=search_manager.current_search())
+                           service_tiers=SERVICE_TIERS, active_search=search_manager.current_search(),
+                           max_concurrent=search_manager.settings.maxConcurrent)
 
 
 @app.get("/api/models")
@@ -256,7 +257,9 @@ def graph_page(session_id):
         offset = int(request.args.get("offset", 0))
         compact = request.args.get("view") == "branch"
         session = search_manager.sessions.get(session_id)
-        if session is None:
+        if request.args.get("view") == "overview":
+            page = search_manager.graph_overview(session_id, offset)
+        elif session is None:
             page = search_manager.saved_graph_page(session_id, node, offset, compact)
         else:
             page = search_manager.graph_page(session, node, offset, compact)

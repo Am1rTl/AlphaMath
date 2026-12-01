@@ -52,11 +52,88 @@ async function api(path, options = {}) {
   return data;
 }
 
+const limitForm = byId("request-limit-form");
+const limitInput = byId("request-limit");
+const limitButton = limitForm.querySelector("button");
+const limitFeedback = byId("request-limit-feedback");
+let savedLimit = limitInput.valueAsNumber;
+let savingLimit = false;
+let limitVersion = 0;
+
+function updateLimitButton() {
+  limitButton.disabled = savingLimit || !limitInput.validity.valid || limitInput.valueAsNumber === savedLimit;
+}
+
+limitInput.addEventListener("input", () => {
+  limitFeedback.textContent = "";
+  updateLimitButton();
+});
+limitForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (savingLimit || !limitForm.reportValidity()) return;
+  savingLimit = true;
+  limitVersion++;
+  limitInput.disabled = true;
+  updateLimitButton();
+  try {
+    const data = await api("/settings", {method: "PUT", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({maxConcurrent: limitInput.valueAsNumber})});
+    savedLimit = data.settings.maxConcurrent;
+    limitInput.value = savedLimit;
+    limitFeedback.textContent = "Request limit saved: " + savedLimit;
+  } catch (error) {
+    limitFeedback.textContent = error.message;
+  } finally {
+    savingLimit = false;
+    limitInput.disabled = false;
+    updateLimitButton();
+  }
+});
+
+// Refresh a restored tab without replacing an unsaved edit.
+async function syncLimit() {
+  if (savingLimit || document.hidden) return;
+  const ticket = ++limitVersion;
+  try {
+    const data = await api("/settings", {cache: "no-store"});
+    if (ticket !== limitVersion) return;
+    if (limitInput.valueAsNumber === savedLimit) limitInput.value = data.settings.maxConcurrent;
+    if (savedLimit !== data.settings.maxConcurrent) limitFeedback.textContent = "";
+    savedLimit = data.settings.maxConcurrent;
+    updateLimitButton();
+  } catch {
+    // The last confirmed limit remains visible. Saving reports any service error.
+  }
+}
+document.addEventListener("visibilitychange", syncLimit);
+window.addEventListener("pageshow", event => { if (event.persisted) syncLimit(); });
+
 function element(tag, text, cls) {
   const el = document.createElement(tag);
   el.textContent = text;
   if (cls) el.className = cls;
   return el;
+}
+
+const logPane = byId("logs");
+let lastLog = null;
+
+function showLogs(entries) {
+  const latest = entries.at(-1);
+  if (latest?.id && latest.id === lastLog) return;
+  lastLog = latest?.id;
+  // A reader following older events should keep the same line in view.
+  const anchor = logPane.scrollTop > 0 && Array.from(logPane.children).find(row =>
+    row.offsetTop + row.offsetHeight > logPane.scrollTop);
+  const delta = anchor ? logPane.scrollTop - anchor.offsetTop : 0;
+  const rows = entries.slice().reverse().map(log => {
+    const row = element("div", log.timestamp + "  " + log.message, "log-entry " + log.type);
+    row.dataset.event = log.id || "";
+    return row;
+  });
+  logPane.replaceChildren(...rows);
+  const kept = anchor?.dataset?.event && rows.find(row => row.dataset.event === anchor.dataset.event);
+  if (kept) logPane.scrollTop = kept.offsetTop + delta;
 }
 
 function displayStatement(problem, kind) {
@@ -96,13 +173,17 @@ function show(data) {
   tree.observe(data);
   byId("beam-indicator").textContent = data.report?.beamWidth ? "BRANCH LIMIT: " + data.report.beamWidth : "ADAPTIVE BRANCHING";
   byId("tree-proof").hidden = !data.report?.proofNode;
-  byId("node-title").textContent = data.node.name;
+  const step = data.node.stepCode || "";
+  const description = data.node.description ?? data.node.name;
+  byId("node-title").textContent = description || step || data.node.name;
+  byId("node-title").classList.toggle("tactic-title", Boolean(step && !description));
+  byId("step-code").textContent = step;
+  byId("step-panel").hidden = !step || !description;
   byId("node-status").textContent = data.node.status;
   byId("node-details").textContent = data.problem ?? data.node.details ?? "";
   byId("node-lean-code").textContent = data.node.leanCode || "";
   byId("lean-panel").classList.toggle("hidden", !data.node.leanCode);
-  byId("logs").replaceChildren(...data.logs.slice().reverse().map(log =>
-    element("div", log.timestamp + "  " + log.message, "log-entry " + log.type)));
+  showLogs(data.logs);
   byId("status-indicator").textContent = "STATUS: " + data.status.toUpperCase() +
     (data.report?.attempt > 1 ? " · ATTEMPT " + data.report.attempt : "");
   byId("phase-indicator").textContent = data.report?.reason || data.logs.at(-1)?.message || "";
@@ -186,10 +267,13 @@ function openSession(id) {
   byId("tree-proof").hidden = true;
   byId("node-status").textContent = "";
   byId("node-title").textContent = "Select a step";
+  byId("node-title").classList.remove("tactic-title");
+  byId("step-panel").hidden = true;
+  byId("step-code").textContent = "";
   byId("node-details").textContent = "";
   byId("node-lean-code").textContent = "";
   byId("lean-panel").classList.add("hidden");
-  byId("logs").replaceChildren();
+  showLogs([]);
   byId("final-answer").textContent = "";
   byId("phase-indicator").textContent = "";
   byId("stop-task").hidden = pauseTask.hidden = applyModel.hidden = true;

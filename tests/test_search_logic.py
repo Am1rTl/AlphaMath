@@ -70,6 +70,32 @@ class TestSearchLogic(unittest.TestCase):
         self.assertEqual(leaf["parent"], "root")
         self.assertEqual(leaf["node"]["details"], "private detail")
 
+    def test_overview_pages_match_live_checkpoint_and_legacy_storage(self):
+        for i in range(150):
+            child = SearchNode(str(i), "root", 1, "long idea " * 100, "private detail", "pending", 1)
+            self.root.children.append(child.id)
+            self.session.nodes[child.id] = child
+        self.session.status = "paused"
+        with tempfile.TemporaryDirectory() as tmp, patch("search_manager.DB_PATH", Path(tmp) / "views.db"):
+            manager = SearchManager(Path(tmp))
+            manager.sessions["test"] = self.session
+            first = manager.graph_overview("test", 0)
+            tail = manager.graph_overview("test", first["nextOffset"])
+            self.assertIsNone(tail["nextOffset"])
+            self.assertEqual(len(first["nodes"]), 128)
+            self.assertEqual([n["id"] for n in first["nodes"] + tail["nodes"]], list(self.session.nodes))
+            self.assertEqual(set(first["nodes"][1]), {"id", "parent", "name", "status"})
+            self.assertEqual(len(first["nodes"][1]["name"]), 180)
+            manager._save_session_to_db(self.session)
+            manager.sessions.clear()
+            for legacy in (False, True):
+                if legacy:
+                    with closing(sqlite3.connect(Path(tmp) / "views.db")) as db, db:
+                        db.execute("DELETE FROM graph_nodes")
+                self.assertEqual(manager.graph_overview("test", 0), first)
+                self.assertEqual(manager.graph_overview("test", first["nextOffset"]), tail)
+                self.assertEqual(manager.sessions, {})
+
     def test_indexed_and_legacy_history_pages_match(self):
         for i in reversed(range(23)):
             child = SearchNode(str(i), "root", 1, f"node {i}", "details", "failed", 1)
@@ -97,6 +123,36 @@ class TestSearchLogic(unittest.TestCase):
                 self.assertIsNone(manager.saved_graph_page("missing"))
                 with self.assertRaises(KeyError):
                     manager.saved_graph_page("test", "missing")
+
+    def test_inspector_recovers_old_tactic_and_retains_full_new_idea(self):
+        tactic = "obtain ⟨p, hpB, hpGood, hpCoprime⟩ := h_admissible 2 (by decide) B"
+        idea = "Apply admissibility at the chosen modulus. " * 7
+        self.root.lean_code = self.header
+        labels = (tactic[:40] + "...", idea.strip())
+        for i, label in enumerate(labels):
+            child = SearchNode(str(i), "root", 1, label, "⊢ False", "pending", 1,
+                               lean_code=self.header + "\n  " + tactic + "\n    exact hpGood")
+            self.root.children.append(child.id)
+            self.session.nodes[child.id] = child
+        self.session.status = "paused"
+        with tempfile.TemporaryDirectory() as tmp, patch("search_manager.DB_PATH", Path(tmp) / "views.db"):
+            manager = SearchManager(Path(tmp))
+            manager._save_session_to_db(self.session)
+            readers = [lambda key: manager.graph_page(self.session, key),
+                       lambda key: manager.saved_graph_page("test", key)]
+            for indexed in (True, False):
+                if not indexed:
+                    with closing(sqlite3.connect(Path(tmp) / "views.db")) as db, db:
+                        db.execute("DELETE FROM graph_nodes")
+                for read in readers:
+                    for key, description in (("0", ""), ("1", idea.strip())):
+                        node = read(key)["node"]
+                        self.assertEqual(node["stepCode"], tactic + "\n  exact hpGood")
+                        self.assertEqual(node["description"], description)
+                    summaries = read("root")["children"]
+                    self.assertLessEqual(len(summaries[1]["name"]), 180)
+                    self.assertNotIn("stepCode", summaries[0])
+                    self.assertNotIn("description", summaries[1])
 
     def test_node_budget_preserves_open_goals(self):
         self.session.budget.max_nodes = 1
@@ -147,8 +203,9 @@ class TestAdaptiveBranches(unittest.TestCase):
         node = SearchNode("n", "r", 2, "step", "", "pending", 1, lean_code=header)
         budget = SearchBudget(max_calls=1)
         session = SearchSession("s", header, "running", root_id="r", budget=budget, nodes={"n": node}, lean=Mock())
+        full_idea = "Use admissibility for this modulus. " * 7
         manager._generate_tactics = Mock(return_value=[
-            {"idea": f"Approach {i}", "tactic": f"step{i}"} for i in range(10)
+            {"idea": full_idea if i == 9 else f"Approach {i}", "tactic": f"step{i}"} for i in range(10)
         ] + ["step1"])
         session.lean.verify.side_effect = lambda text, timeout: (
             (False, "unknown tactic", "") if text.endswith("step9") else (True, "", "⊢ True"))
@@ -156,6 +213,7 @@ class TestAdaptiveBranches(unittest.TestCase):
         self.assertEqual(len(node.children), 10)
         self.assertEqual(session.nodes[node.children[8]].name, "Approach 8")
         rejected = session.nodes[node.children[9]]
+        self.assertEqual(rejected.name, full_idea.strip())
         self.assertEqual((rejected.status, rejected.details), ("rejected", "unknown tactic"))
         self.assertEqual(session.lean.verify.call_count, 10)
 

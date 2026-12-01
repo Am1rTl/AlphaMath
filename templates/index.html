@@ -74,6 +74,15 @@
             <button id="stop-task" hidden>Stop task</button>
           </div>
           <small id="task-feedback" role="status"></small>
+          <form id="request-limit-form">
+            <label for="request-limit">Concurrent model requests</label>
+            <div class="request-limit-controls">
+              <input id="request-limit" type="number" min="1" max="64" step="1" required value="{{ max_concurrent }}" aria-describedby="request-limit-scope">
+              <button type="submit" disabled>Apply limit</button>
+            </div>
+            <small id="request-limit-scope">Shared by all searches. Takes effect as new requests start.</small>
+            <small id="request-limit-feedback" role="status"></small>
+          </form>
           <div class="status-group">
             <div id="status-indicator">Ready</div>
             <div id="beam-indicator">Adaptive branching</div>
@@ -98,7 +107,14 @@
             <span class="open">Open</span><span class="explored">Explored</span>
             <span class="rejected">Rejected</span><span class="timed-out">Timed out</span><span class="proved">Proved</span>
           </div>
-          <div id="graph-viewport" tabindex="0" aria-label="Expanded proof branches. Use arrow keys to browse steps and Enter to inspect.">
+          <div class="graph-controls">
+            <span id="graph-count" aria-live="polite"></span>
+            <div role="group" aria-label="Graph scale">
+              <button id="graph-fit" type="button" aria-pressed="true">Fit graph</button>
+              <button id="graph-detail" type="button" aria-pressed="false">Detail scale</button>
+            </div>
+          </div>
+          <div id="graph-viewport" tabindex="0" aria-label="Full proof graph. Use arrow keys to browse steps and Enter to inspect.">
             <div class="graph-space"><canvas aria-hidden="true"></canvas></div>
           </div>
           <div id="graph-caption" aria-live="polite"></div>
@@ -109,6 +125,10 @@
           <div class="node-info">
             <h3 id="node-title">Problem Statement</h3>
             <div id="node-status" class="badge">PENDING</div>
+            <div id="step-panel" hidden>
+              <h4 class="panel-header small">Lean step</h4>
+              <pre id="step-code"></pre>
+            </div>
             <pre id="node-details">Waiting for problem input...</pre>
             <div id="lean-panel" class="lean-panel hidden">
               <h4 class="panel-header small">Accumulated Lean code</h4>
@@ -118,8 +138,8 @@
         </div>
 
         <div class="panel log-panel">
-          <h2 class="panel-header">Search log</h2>
-          <div id="logs" class="logs"></div>
+          <h2 class="panel-header" id="logs-heading">Solver logs</h2>
+          <div id="logs" class="logs" role="region" aria-labelledby="logs-heading" tabindex="0"></div>
         </div>
       </section>
       <section class="panel final-panel" aria-labelledby="result-heading">
