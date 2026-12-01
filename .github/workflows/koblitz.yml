@@ -1,0 +1,68 @@
+name: Koblitz research checks
+
+on:
+  pull_request:
+    paths:
+      - 'Lean/**'
+      - 'research/koblitz/**'
+      - 'backend/**'
+      - '.github/workflows/koblitz.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'Lean/**'
+      - 'research/koblitz/**'
+      - 'backend/**'
+      - '.github/workflows/koblitz.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  formal-progress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      OPENROUTER_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install replay runtime and the production sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap zstd apparmor-profiles
+          sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          python -m pip install httpx==0.28.1 numpy==1.26.4
+      - name: Install the pinned Lean toolchain
+        shell: bash
+        run: |
+          LEAN_VERSION="$(sed -n 's#^leanprover/lean4:##p' Lean/lean-toolchain)"
+          [[ "$LEAN_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]
+          LEAN_ARCHIVE="lean-${LEAN_VERSION#v}-linux"
+          curl --fail --location --retry 3 "https://github.com/leanprover/lean4/releases/download/${LEAN_VERSION}/${LEAN_ARCHIVE}.tar.zst" -o "$RUNNER_TEMP/lean.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$LEAN_ARCHIVE/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: Lean/.lake/packages
+          key: koblitz-mathlib-${{ runner.os }}-${{ hashFiles('Lean/lean-toolchain', 'Lean/lake-manifest.json') }}
+      - name: Fetch the required pinned Mathlib modules
+        working-directory: Lean
+        run: |
+          lake exe cache get Mathlib.Data.Nat.Prime.Basic Mathlib.Data.Nat.Prime.Infinite Mathlib.SetTheory.Cardinal.Finite Mathlib.Tactic.Linarith
+      - name: Compile all six partial lemmas
+        working-directory: Lean
+        run: lake build MathProject.KoblitzProgress
+      - name: Replay finite agent proposals and audit the partial results
+        run: python research/koblitz/replay.py --output "$RUNNER_TEMP/koblitz-replay"
+      - name: Preserve the exact report and audited proof sources
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: koblitz-replay
+          path: ${{ runner.temp }}/koblitz-replay
+          if-no-files-found: warn
+          retention-days: 30
