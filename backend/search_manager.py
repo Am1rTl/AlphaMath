@@ -28,7 +28,7 @@ from search_queue import MAX_PROVIDER_CONCURRENCY, SearchQueue, SearchSettings
 from lean_server import LEAN_TIMEOUT, LeanServerProcess
 from lean_service import LeanCheckService
 from lean_statement import StatementValidationError, looks_like_lean_statement, parse_lean_statement
-from lean_limits import lean_slots
+from lean_limits import DEFAULT_LEAN_CHECK_SECONDS, LEAN_AUDIT_SECONDS, lean_slots
 from llm_prompts import (
     formalize_llm,
     generate_refinements_llm,
@@ -135,6 +135,7 @@ class SearchSession:
     activity: Optional[dict] = field(default=None, init=False, repr=False)
     final_answer: str = ""
     lean: Optional[LeanServerProcess] = None
+    lean_check_seconds: int = field(default=DEFAULT_LEAN_CHECK_SECONDS, init=False)
     beam_width: Optional[int] = None
     control_lock: threading.RLock = field(default_factory=threading.RLock)
     budget: SearchBudget = field(default_factory=SearchBudget)
@@ -217,6 +218,8 @@ class SearchManager:
                 conn.execute("INSERT OR REPLACE INTO search_settings VALUES(1,?)", (json.dumps(asdict(updated)),))
                 conn.commit()
             self.settings = updated
+            for session in self.sessions.values():
+                session.lean_check_seconds = updated.leanCheckSeconds
             provider_slots.resize(updated.maxConcurrent)
             lean_slots.resize(updated.maxConcurrentLean)
             self.queue.resize(updated.maxConcurrent)
@@ -521,6 +524,7 @@ class SearchManager:
             if session.status != "queued" or session.deleted:
                 return
             self._restore_budget(session)
+            session.lean_check_seconds = self.settings.leanCheckSeconds
             session.lean = None
             session.report.pop("retryAt", None)
             session.status = "running"
@@ -703,8 +707,9 @@ class SearchManager:
                     # Old checkpoints can contain a verified node produced by an
                     # earlier auditor. Recheck it before creating a new artifact.
                     ancestor = self._statement_node(session, node)
+                    audit_seconds = max(LEAN_AUDIT_SECONDS, session.lean_check_seconds)
                     audited, report = session.lean.audit(
-                        node.lean_code, ancestor.lean_code, min(90, session.budget.remaining()))
+                        node.lean_code, ancestor.lean_code, min(audit_seconds, session.budget.remaining()))
                     if audited:
                         self._publish_proof(session, node, ancestor.lean_code, report)
                         break
@@ -956,18 +961,29 @@ class SearchManager:
     @staticmethod
     def _requeue_lean_timeout(session, checked):
         proposal, _, _, (result, duration) = checked
-        if result[0] or result[1] != LEAN_TIMEOUT:
+        if result[0] or result[1] != LEAN_TIMEOUT or session.stop_event.is_set():
             return False
-        retries = proposal.setdefault("_leanRetries", [])
-        if "check" in retries:
-            return False
-        retries.append("check")
-        session.logs.append(_log_entry(f"Lean check timed out after {duration:.1f}s; retry scheduled.", "warning"))
-        remaining = session.budget.remaining()
-        limit = session.report.get("maxAttempts", 1)
-        if remaining < min(60, session.budget.max_seconds) and (not limit or session.report.get("attempt", 1) < limit):
+        return SearchManager._lean_retry_duration(
+            session, proposal, "check", duration, session.lean_check_seconds) is not None
+
+    @staticmethod
+    def _lean_retry_duration(session, proposal, stage, duration, limit):
+        max_attempts = session.report.get("maxAttempts", 1)
+        another_attempt = not max_attempts or session.report.get("attempt", 1) < max_attempts
+        # A check cut short by an attempt can still use its full retry later.
+        # If the attempt itself is shorter than the configured check, use the
+        # attempt as its budget so this proposal cannot be deferred forever.
+        if another_attempt and duration < limit < session.budget.max_seconds:
             raise LeanRetryDeferred()
-        return True
+        retried = proposal.setdefault("_leanRetries", [])
+        if stage in retried:
+            return None
+        retried.append(stage)
+        session.logs.append(_log_entry(f"Lean {stage} timed out after {duration:.1f}s; retry scheduled.", "warning"))
+        remaining = session.budget.remaining()
+        if another_attempt and remaining < min(limit, session.budget.max_seconds):
+            raise LeanRetryDeferred()
+        return min(limit, remaining)
 
     @staticmethod
     def _node_capacity(session):
@@ -1132,22 +1148,12 @@ class SearchManager:
         proposal = node.proposals[0]
         if isinstance(proposal, str):
             proposal = node.proposals[0] = {"tactic": proposal}
-        retried = proposal.setdefault("_leanRetries", [])
-        if stage in retried:
-            return result
-        retried.append(stage)
-        session.logs.append(_log_entry(f"Lean {stage} timed out after {duration:.1f}s; retry scheduled.", "warning"))
-        # At a round deadline the proposal and retry marker survive the checkpoint.
-        remaining = session.budget.remaining()
-        max_attempts = session.report.get("maxAttempts", 1)
-        another_attempt = not max_attempts or session.report.get("attempt", 1) < max_attempts
-        if remaining < min(limit, session.budget.max_seconds) and another_attempt:
-            raise LeanRetryDeferred()
-        return check(min(limit, remaining))
+        retry = self._lean_retry_duration(session, proposal, stage, duration, limit)
+        return result if retry is None else check(retry)
 
     @staticmethod
     def _initial_lean_check(session, node, proposal, is_header=False, local_result=None):
-        limit = 90.0 if is_header else 60.0
+        limit = max(LEAN_AUDIT_SECONDS, session.lean_check_seconds) if is_header else session.lean_check_seconds
         tactic = proposal["tactic"]
         if is_header:
             try:
@@ -1209,7 +1215,7 @@ class SearchManager:
         local_code = f"{context_code}\n  {local_tactic}"
         local_result = None
         if not node.proposals and not is_root_formalization and node.depth == 1:
-            result = session.lean.verify(local_code, timeout=min(60, session.budget.remaining()))
+            result = session.lean.verify(local_code, timeout=min(session.lean_check_seconds, session.budget.remaining()))
             if result[0] and not result[2].strip():
                 local_result = result
 
@@ -1413,7 +1419,8 @@ class SearchManager:
 
     def _commit_lean_check(self, session, node, proposal, storage_code, verification_code, initial,
                            is_root_formalization=False, local_result=None):
-        verify_timeout = 90.0 if is_root_formalization else 60.0
+        verify_timeout = (max(LEAN_AUDIT_SECONDS, session.lean_check_seconds)
+                          if is_root_formalization else session.lean_check_seconds)
         if session.stop_event.is_set():
             return False
         candidate = proposal["tactic"]
@@ -1435,7 +1442,8 @@ class SearchManager:
             is_complete = not new_goal_state.strip()
             if is_complete:
                 ancestor = self._statement_node(session, node)
-                audited, report = self._check_with_retry(session, node, "audit", 90.0,
+                audit_seconds = max(LEAN_AUDIT_SECONDS, session.lean_check_seconds)
+                audited, report = self._check_with_retry(session, node, "audit", audit_seconds,
                         lambda timeout: session.lean.audit(storage_code, ancestor.lean_code, timeout))
                 if not audited:
                     node.proposals.pop(0)

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from lean_cache import CheckOutcome, LeanResultCache, LEAN_TIMEOUT, LEAN_STOPPED
 from lean_environment import EnvironmentMonitor
-from lean_limits import lean_slots
+from lean_limits import MAX_LEAN_CHECK_SECONDS, lean_slots
 from lean_lsp import LeanLspWorker, LeanLspError, LeanLspTimeout
 
 
@@ -139,7 +139,7 @@ class LeanCheckService:
         # CPU remains a lifetime bound. A worker killed after cumulative CPU use
         # is discarded; a fresh sandbox may retry within the original deadline.
         command = [*args, "--ro-bind", prlimit, "/limit", "/limit", "--as=17179869184",
-                   "--cpu=90", "--fsize=4194304", "--nofile=32768", "--nproc=256", "--",
+                   f"--cpu={2 * MAX_LEAN_CHECK_SECONDS}", "--fsize=4194304", "--nofile=32768", "--nproc=256", "--",
                    "/lean/bin/lean", "-j2", "-M2048"]
         self.command = [*command, "--stdin", "--json"]
         self.server_command = [*command, "-Dserver.reportDelayMs=0", "--server"]

@@ -6,6 +6,10 @@ from pathlib import Path
 
 
 GIB = 1024 ** 3
+MIN_LEAN_CHECK_SECONDS = 5
+DEFAULT_LEAN_CHECK_SECONDS = 60
+MAX_LEAN_CHECK_SECONDS = 600
+LEAN_AUDIT_SECONDS = 90
 # Lean's -M2048 limit covers its own allocations. Allow additional runtime overhead.
 CHECK_MEMORY = 5 * GIB // 2
 SERVICE_RESERVE = GIB

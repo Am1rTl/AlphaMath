@@ -250,7 +250,7 @@ class TestParallelTactics(unittest.TestCase):
                 patch("search_manager.lean_slots", LeanSlots(1)), \
                 self.assertRaisesRegex(BudgetExceeded, "Deferring Lean retry"):
             manager._expand_frontier(session, slow, set(), None)
-        self.assertEqual(slow.proposals, [{"tactic": "slow", "_leanRetries": ["check"]}])
+        self.assertEqual(slow.proposals, [{"tactic": "slow"}])
         self.assertEqual(session.nodes[ready.children[0]].name, "ready")
         self.assertEqual(session.lean.verify.call_count, 2)
 

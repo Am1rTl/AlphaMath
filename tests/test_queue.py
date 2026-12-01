@@ -131,6 +131,18 @@ class SearchQueueTests(unittest.TestCase):
         self.assertEqual(task.status, "stopped")
         self.assertEqual(task.report["attempt"], 1)
 
+    def test_lean_timeout_settings_apply_to_existing_searches_and_persist(self):
+        manager = SearchManager(self.root)
+        task = manager.create_session("theorem test : True := by", budget=SearchBudget(max_nodes=1))
+        task.thread.join(5)
+        self.assertEqual(task.lean_check_seconds, 60)
+        self.assertEqual(manager.update_settings({"leanCheckSeconds": 120})["leanCheckSeconds"], 120)
+        self.assertEqual(task.lean_check_seconds, 120)
+        self.assertEqual(SearchManager(self.root).settings.leanCheckSeconds, 120)
+        for value in (0, 601, True, 120.5):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "leanCheckSeconds"):
+                manager.update_settings({"leanCheckSeconds": value})
+
     def test_model_calls_share_gate(self):
         slots = GenerationSlots(1)
         entered = threading.Event()

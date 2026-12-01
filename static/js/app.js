@@ -181,7 +181,7 @@ function showResources(data) {
     } else if (search?.readyLean && resources.lean.active >= resources.lean.limit) {
       detail = "Queued Lean checks are waiting for an available slot.";
     } else if (search?.leanRetryDeferred) {
-      detail = "A timed-out Lean check will retry in the next attempt.";
+      detail = "A Lean check was deferred to the next attempt.";
     } else if (search && !search.readyLean && !search.checksInFlight && search.modelInFlight) {
       detail = "Lean is waiting for candidates from the model.";
     } else if (hasCallCounts && usage.calls >= usage.callsLimit) {

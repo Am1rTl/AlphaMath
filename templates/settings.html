@@ -36,6 +36,16 @@
           </div>
         </div>
       </section>
+      <section aria-labelledby="lean-check-heading">
+        <h2 id="lean-check-heading">Lean check timeout</h2>
+        <div class="limits">
+          <div>
+            <label for="leanCheckSeconds">Seconds per Lean check</label>
+            <input type="number" id="leanCheckSeconds" name="leanCheckSeconds" required min="5" max="600" value="{{ settings.leanCheckSeconds }}" aria-describedby="lean-timeout-help">
+            <p id="lean-timeout-help">Applies to new checks in running searches. The time left in an attempt can shorten a check. Statement checks and proof audits have a budget of at least 90 seconds before that deadline is applied.</p>
+          </div>
+        </div>
+      </section>
       <section aria-labelledby="limits-heading">
         <h2 id="limits-heading">Limits for new searches</h2>
         <div class="limits">

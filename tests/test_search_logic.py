@@ -291,7 +291,7 @@ class TestLeanDiagnostics(unittest.TestCase):
             self.manager._expand_node(self.session, self.node)
         self.assertFalse(self.node.children)
         self.assertEqual(self.node.proposals[0]["tactic"], "simplify")
-        self.assertEqual(self.node.proposals[0]["_leanRetries"], ["check"])
+        self.assertNotIn("_leanRetries", self.node.proposals[0])
         self.session.budget = SearchBudget(max_calls=1)
         self.session.lean.verify.return_value = (True, "", "⊢ True")
         self.manager._expand_node(self.session, self.node)
@@ -299,6 +299,16 @@ class TestLeanDiagnostics(unittest.TestCase):
         self.assertEqual(len(retried), 2)
         self.assertEqual(len(self.node.children), 2)
         self.manager._generate_tactics.assert_called_once()
+
+    def test_longer_timeout_reaches_initial_check_and_retry(self):
+        self.session.lean_check_seconds = 120
+        self.session.lean.verify.side_effect = [(False, "Lean check timed out", ""),
+                                                (True, "Open goals", "⊢ True")]
+        proposal = {"tactic": "solve_step"}
+        self.node.proposals = [proposal]
+        checked = self.manager._initial_lean_check(self.session, self.node, proposal)
+        self.manager._commit_lean_check(self.session, self.node, *checked)
+        self.assertEqual([call.kwargs["timeout"] for call in self.session.lean.verify.mock_calls], [120, 120])
 
     @patch("search_manager.lean_slots", LeanSlots(3))
     def test_sibling_checks_overlap_and_preserve_budget_and_order(self):

@@ -3,6 +3,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass
 import threading
 import time
+from lean_limits import DEFAULT_LEAN_CHECK_SECONDS, MAX_LEAN_CHECK_SECONDS, MIN_LEAN_CHECK_SECONDS
 
 
 MAX_PROVIDER_CONCURRENCY = 64
@@ -17,6 +18,7 @@ class SearchSettings:
     maxSeconds: int = 300
     maxAttempts: int = 0
     maxConcurrentLean: int = 0
+    leanCheckSeconds: int = DEFAULT_LEAN_CHECK_SECONDS
 
     @classmethod
     def updated(cls, old, changes, *, lean_capacity):
@@ -25,10 +27,11 @@ class SearchSettings:
             raise ValueError("Unknown search setting")
         fields.update(changes)
         for key, value in fields.items():
-            minimum = {"maxNodes": 3, "maxAttempts": 0, "maxConcurrentLean": 0}.get(key, 1)
+            minimum = {"maxNodes": 3, "maxAttempts": 0, "maxConcurrentLean": 0,
+                       "leanCheckSeconds": MIN_LEAN_CHECK_SECONDS}.get(key, 1)
             maximum = {"maxConcurrent": MAX_PROVIDER_CONCURRENCY, "maxConcurrentLean": lean_capacity,
                        "maxCalls": 100000, "maxOutputTokens": 1000000, "maxNodes": 100000,
-                       "maxSeconds": 604800, "maxAttempts": 100000}[key]
+                       "maxSeconds": 604800, "maxAttempts": 100000, "leanCheckSeconds": MAX_LEAN_CHECK_SECONDS}[key]
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")
         return cls(**fields)

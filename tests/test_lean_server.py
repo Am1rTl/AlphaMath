@@ -12,6 +12,18 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 from lean_server import LeanServerProcess
+from lean_cache import CheckOutcome
+
+
+class TestLeanDeadline(unittest.TestCase):
+    def test_configured_check_can_exceed_ninety_seconds(self):
+        service = Mock(unsafe=True, reuse_enabled=False)
+        service.execute.return_value = CheckOutcome((True, "Proof complete", ""))
+        with patch("lean_server.time.monotonic", return_value=1000):
+            lean = LeanServerProcess(ROOT / "Lean", service=service)
+            lean.verify("example : True := by trivial", timeout=120)
+        self.assertEqual(service.prepare.call_args.args[0], 1120)
+        self.assertEqual(service.execute.call_args.args[2], 1120)
 
 
 class TestLeanAudit(unittest.TestCase):

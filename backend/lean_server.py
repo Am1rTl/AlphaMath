@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 from lean_cache import LEAN_TIMEOUT, LEAN_STOPPED
+from lean_limits import DEFAULT_LEAN_CHECK_SECONDS, MAX_LEAN_CHECK_SECONDS
 from lean_service import LeanCheckService
 from lean_statement import parse_lean_statement, StatementValidationError
 
@@ -20,7 +21,7 @@ class LeanServerProcess:
         self.service.prepare(time.monotonic() + 10)
 
     def _verify(self, text, timeout, fresh):
-        deadline = time.monotonic() + max(0, min(timeout, 90))
+        deadline = time.monotonic() + max(0, min(timeout, MAX_LEAN_CHECK_SECONDS))
         self.output.axioms = ""
         if self.closed:
             return False, LEAN_STOPPED, ""
@@ -40,10 +41,10 @@ class LeanServerProcess:
         self.output.axioms = outcome.axioms
         return outcome.result
 
-    def verify(self, text: str, timeout: float = 60):
+    def verify(self, text: str, timeout: float = DEFAULT_LEAN_CHECK_SECONDS):
         return self._verify(text, timeout, fresh=False)
 
-    def verify_fresh(self, text: str, timeout: float = 60):
+    def verify_fresh(self, text: str, timeout: float = DEFAULT_LEAN_CHECK_SECONDS):
         """Bypass both result cache and warm workers for independent replay."""
         return self._verify(text, timeout, fresh=True)
 
