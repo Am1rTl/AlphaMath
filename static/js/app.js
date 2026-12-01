@@ -2,6 +2,8 @@ import {ProofTree} from "./proof-tree.js";
 const byId = id => document.getElementById(id);
 const input = byId("problem-input");
 const solve = byId("solve-button");
+const newSearch = byId("new-search");
+const statementTitle = byId("statement-title");
 const modelInput = byId("model-input");
 const reasoningInput = byId("reasoning-effort");
 const tierInput = byId("service-tier");
@@ -57,7 +59,26 @@ function element(tag, text, cls) {
   return el;
 }
 
+function displayStatement(problem, kind) {
+  input.value = problem;
+  input.scrollTop = 0;
+  const name = problem.match(/^\s*(?:theorem|lemma)\s+([^\s(:{\[]+)/m)?.[1];
+  const title = name?.split(".").at(-1).replaceAll("_", " ");
+  statementTitle.textContent = kind === "koblitz-t1" ? "Refined Koblitz conjecture" :
+    title ? title[0].toUpperCase() + title.slice(1) : "Problem statement";
+  const summary = byId("koblitz-statement");
+  const isKoblitz = kind === "koblitz-t1";
+  if (summary) {
+    summary.hidden = !isKoblitz;
+    summary.open = isKoblitz;
+  }
+  byId("statement-code").open = !isKoblitz;
+}
+
 function show(data) {
+  if (typeof data.problem === "string" && (!page || input.value !== data.problem)) {
+    displayStatement(data.problem, data.problemKind);
+  }
   if (data.report?.model && (!page || !generationOptionsChanged(page.report))) {
     modelInput.value = data.report.model;
     reasoningInput.value = data.report.reasoningEffort || "";
@@ -77,7 +98,7 @@ function show(data) {
   byId("tree-proof").hidden = !data.report?.proofNode;
   byId("node-title").textContent = data.node.name;
   byId("node-status").textContent = data.node.status;
-  byId("node-details").textContent = data.node.details || "";
+  byId("node-details").textContent = data.problem ?? data.node.details ?? "";
   byId("node-lean-code").textContent = data.node.leanCode || "";
   byId("lean-panel").classList.toggle("hidden", !data.node.leanCode);
   byId("logs").replaceChildren(...data.logs.slice().reverse().map(log =>
@@ -119,7 +140,11 @@ async function refresh() {
       if (ticket !== version) return;
       byId("phase-indicator").textContent = data.error || response.statusText;
       if (response.status < 500) {
-        solve.disabled = false;
+        if (!page) {
+          byId("status-indicator").textContent = "Unavailable";
+          statementTitle.textContent = "Session unavailable";
+          byId("tree-range").textContent = "";
+        }
         return;
       }
       throw new Error(data.error || response.statusText);
@@ -145,14 +170,34 @@ function navigate(id, start = 0) {
 }
 
 function openSession(id) {
+  session = id;
+  page = null;
+  document.body.dataset.view = "session";
+  displayStatement("", null);
+  statementTitle.textContent = "Loading statement…";
+  input.readOnly = true;
+  modelInput.value = reasoningInput.value = tierInput.value = "";
+  proposals.hidden = solve.hidden = true;
+  proposals.replaceChildren();
+  newSearch.hidden = false;
   feedback.textContent = "";
+  byId("status-indicator").textContent = "Loading session…";
+  byId("beam-indicator").textContent = "";
+  byId("tree-proof").hidden = true;
+  byId("node-status").textContent = "";
+  byId("node-title").textContent = "Select a step";
+  byId("node-details").textContent = "";
+  byId("node-lean-code").textContent = "";
+  byId("lean-panel").classList.add("hidden");
+  byId("logs").replaceChildren();
+  byId("final-answer").textContent = "";
+  byId("phase-indicator").textContent = "";
   byId("stop-task").hidden = pauseTask.hidden = applyModel.hidden = true;
   tree.reset(id);
-  session = id;
   const url = new URL(location.href);
   url.searchParams.set("session", id);
   window.history.replaceState(null, "", url);
-  page = null;
+  byId("settings-link").href = "/settings?" + new URLSearchParams({session: id});
   if (sidebar.open) sidebar.close();
   navigate(null);
 }
@@ -196,15 +241,17 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });
 
-input.value = "Prove that for all integers n, if n^2 is even then n is even.";
+document.body.dataset.view = "draft";
 proposals.onchange = () => { input.value = proposals.value; };
 solve.onclick = async () => {
-  if (starting || !input.value.trim()) return;
+  if (session || starting || !input.value.trim()) return;
   starting = true;
-  solve.disabled = true;
+  input.readOnly = true;
+  proposals.disabled = solve.disabled = true;
   try {
     const result = await api("/session", {method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({problem: input.value.trim(), ...generationOptions()})});
+    if (session) return;
     if (result.status === "review") {
       proposals.replaceChildren(...result.statements.map(text => new Option(text, text)));
       proposals.hidden = false;
@@ -213,14 +260,14 @@ solve.onclick = async () => {
       byId("phase-indicator").textContent = "Review the hypotheses and conclusion before starting.";
     } else {
       proposals.hidden = true;
-      solve.textContent = "PROVE";
       openSession(result.sessionId);
     }
   } catch (error) {
-    byId("phase-indicator").textContent = error.message;
+    if (!session) byId("phase-indicator").textContent = error.message;
   } finally {
     starting = false;
-    solve.disabled = false;
+    input.readOnly = Boolean(session);
+    proposals.disabled = solve.disabled = false;
   }
 };
 
@@ -327,4 +374,7 @@ sidebar.addEventListener("click", event => {
 historyMore.onclick = loadHistory;
 
 const linkedSession = new URLSearchParams(location.search).get("session");
-if (linkedSession && /^[a-f0-9]{32}$/.test(linkedSession)) openSession(linkedSession);
+if (linkedSession !== null) {
+  if (/^[a-f0-9]{32}$/.test(linkedSession)) openSession(linkedSession);
+  else byId("phase-indicator").textContent = "Invalid session link. Open a session from history.";
+}

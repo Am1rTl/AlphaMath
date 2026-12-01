@@ -60,11 +60,13 @@ class TestSearchLogic(unittest.TestCase):
             self.root.children.append(child.id)
             self.session.nodes[child.id] = child
         first = self.manager.graph_page(self.session)
+        self.assertEqual(first["problem"], self.session.problem)
         self.assertEqual(len(first["children"]), 8)
         self.assertNotIn("details", first["children"][0])
         last = self.manager.graph_page(self.session, offset=4992)
         self.assertEqual(last["children"][-1]["id"], "4999")
         leaf = self.manager.graph_page(self.session, "4999")
+        self.assertNotIn("problem", leaf)
         self.assertEqual(leaf["parent"], "root")
         self.assertEqual(leaf["node"]["details"], "private detail")
 
@@ -88,6 +90,7 @@ class TestSearchLogic(unittest.TestCase):
                                      manager.graph_page(self.session, key, offset))
                     compact = manager.saved_graph_page("test", key, offset, compact=True)
                     self.assertEqual(compact, manager.graph_page(self.session, key, offset, compact=True))
+                    self.assertNotIn("problem", compact)
                     self.assertNotIn("details", compact["node"])
                     self.assertNotIn("finalAnswer", compact)
                 self.assertEqual(manager.sessions, {})

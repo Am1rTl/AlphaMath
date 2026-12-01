@@ -3,6 +3,7 @@ import httpx
 import argparse
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -50,6 +51,7 @@ logger.setLevel(logging.INFO if args.debug_log else logging.WARNING)
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 LEAN_ROOT = BASE_DIR / "Lean"
+KOBLITZ_TARGET = (BASE_DIR / "research/koblitz/statement.lean.in").read_text(encoding="utf-8").strip()
 
 # --- ЛОГИКА АВТОМАТИЧЕСКОЙ НАСТРОЙКИ LEAN (ИСПРАВЛЕНАЯ) ---
 def ensure_lean_environment():
@@ -123,7 +125,9 @@ search_manager.recover()
 
 @app.get("/settings")
 def settings_page():
-    return render_template("settings.html", settings=asdict(search_manager.settings),
+    session_id = request.args.get("session", "")
+    return render_template("settings.html", session_id=session_id if re.fullmatch(r"[a-f0-9]{32}", session_id) else None,
+                           settings=asdict(search_manager.settings),
                            counts=search_manager.queue.counts(), lean=lean_slots.snapshot(),
                            provider=provider_slots.snapshot())
 
@@ -148,7 +152,8 @@ def health() -> Any:
 
 @app.route("/", methods=["GET"])
 def index() -> Any:
-    return render_template("index.html", model=default_model(), reasoning_efforts=REASONING_EFFORTS, service_tiers=SERVICE_TIERS)
+    return render_template("index.html", model=default_model(), reasoning_efforts=REASONING_EFFORTS,
+                           service_tiers=SERVICE_TIERS, active_search=search_manager.current_search())
 
 
 @app.get("/api/models")
@@ -259,6 +264,8 @@ def graph_page(session_id):
         return jsonify({"error": "Invalid graph node or offset"}), 400
     if page is None:
         return jsonify({"error": "Session not found"}), 404
+    if page.get("problem") == KOBLITZ_TARGET:
+        page["problemKind"] = "koblitz-t1"
     response = jsonify(page)
     response.cache_control.private = True
     response.cache_control.no_cache = True

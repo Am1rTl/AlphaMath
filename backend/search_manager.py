@@ -43,6 +43,7 @@ from llm_prompts import (
 GRAPH_PAGE_SIZE = 8
 MAX_REPAIR_ATTEMPTS = 2
 LEAN_HEADER = re.compile(r"(?:import [\w.]+[ \t]*\n\s*)*(?:theorem|lemma|example)\s")
+DECLARATION_NAME = re.compile(r"^\s*(?:theorem|lemma)\s+([^\s(:{\[]+)", re.MULTILINE)
 
 
 
@@ -278,6 +279,16 @@ class SearchManager:
         self.sessions[session.id] = session
         return session
 
+    def current_search(self):
+        """Offer a direct link when exactly one loaded task is active."""
+        with self._sessions_lock:
+            active = [s for s in self.sessions.values() if s.status in {"running", "queued", "pausing"}]
+            if len(active) != 1:
+                return None
+            session = active[0]
+            match = DECLARATION_NAME.search(session.problem)
+            return {"id": session.id, "title": match[1] if match else session.problem.partition("\n")[0][:80]}
+
     def get_all_sessions_summary(self, offset=None) -> List[Dict[str, Any]]:
         """Get list of all sessions for sidebar history"""
         with closing(sqlite3.connect(DB_PATH)) as conn:
@@ -288,7 +299,7 @@ class SearchManager:
             items = []
             for session_id, problem, status, created_at in cursor:
                 summary = problem[:50] + "..." if len(problem) > 50 else problem
-                declaration = re.search(r"^\s*(?:theorem|lemma)\s+([^\s(:{\[]+)", problem, re.MULTILINE)
+                declaration = DECLARATION_NAME.search(problem)
                 items.append({
                     "id": session_id,
                     "problem": summary,
@@ -1075,6 +1086,8 @@ class SearchManager:
                     node=summary(node), children=[summary(session.nodes[key])
                     for key in node.children[offset:offset + size]])
         if not compact:
+            if node.id == session.root_id:
+                page["problem"] = session.problem
             page["node"].update(details=node.details, leanCode=node.lean_code)
             page.update(sessionId=session.id, status=session.status, logs=session.logs[-40:],
                         finalAnswer=session.final_answer, report={**session.report, "totalNodes": len(session.nodes)})
@@ -1161,10 +1174,13 @@ class SearchManager:
             tail = conn.execute("""SELECT j.value FROM sessions s, json_each(s.logs) j
                 WHERE s.id=? ORDER BY j.key DESC LIMIT 40""", (session_id,))
             logs = [json.loads(entry[0]) for entry in tail][::-1]
-        return dict(sessionId=session_id, status="interrupted" if row["status"] in {"running", "pausing"} else row["status"],
+        page = dict(sessionId=session_id, status="interrupted" if row["status"] in {"running", "pausing"} else row["status"],
                     root=root, parent=node.pop("parent"), offset=offset, pageSize=GRAPH_PAGE_SIZE,
                     node=node, children=children, logs=logs,
                     finalAnswer=row["final_answer"], report=json.loads(row["metadata"] or "{}"))
+        if node["id"] == root:
+            page["problem"] = conn.execute("SELECT problem FROM sessions WHERE id=?", (session_id,)).fetchone()[0]
+        return page
 
     def serialize_session(self, session: SearchSession) -> Dict[str, Any]:
         tree = self._build_tree(session, session.root_id)

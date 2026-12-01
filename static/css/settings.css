@@ -1,0 +1,38 @@
+:root {
+  color-scheme: light;
+  font-family: "Instrument Sans", system-ui, sans-serif;
+  color: #172e35;
+  background: #f4f4ef;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.masthead { color: #c9d6d6; background: #101e2b; }
+.masthead div { max-width: 70rem; margin: auto; padding: 1.15rem clamp(1rem, 3vw, 2rem); }
+.masthead span { margin: 0 .6rem; color: #839695; }
+.brand { color: white; text-decoration: none; font-weight: 720; }
+main { width: min(52rem, calc(100% - 2rem)); margin: clamp(1.25rem, 4vw, 3rem) auto 4rem; }
+a.back { color: #12695e; text-decoration-thickness: 1px; text-underline-offset: .23em; }
+h1 { margin: .55em 0; font: normal clamp(2.1rem, 5vw, 3.2rem)/1.1 Georgia, serif; }
+h2 { font: 600 1.22rem/1.35 "Instrument Sans", system-ui, sans-serif; margin: 0; }
+h3, label { font-size: .88rem; font-weight: 620; }
+h3 { margin: 0; color: #c8d6d9; }
+.activity, form { border-radius: .85rem; overflow: hidden; }
+.activity { background: #142a34; color: #fff; padding: clamp(1rem, 3vw, 1.75rem); margin-bottom: 1rem; }
+.readouts { display: grid; grid-template-columns: 1fr 2fr; gap: .85rem 2rem; margin-top: 1rem; }
+.readouts p { margin: .45rem 0 0; line-height: 1.6; font-variant-numeric: tabular-nums; }
+form { background: #fff; border: 1px solid #d6dcda; }
+form section, footer { padding: clamp(1rem, 3vw, 1.75rem); }
+form section + section, footer { border-top: 1px solid #d6dcda; }
+form p { color: #4a605e; line-height: 1.6; margin: .5rem 0 1rem; }
+form p:last-child { margin-bottom: 0; }
+.limits { margin-top: 1.15rem; display: grid; grid-template-columns: 1fr 1fr; gap: 1rem 1.25rem; }
+label { display: block; margin-bottom: .45rem; }
+input { width: 100%; max-width: 23rem; padding: .65rem .75rem; background: #fbfcfa; border: 1px solid #aebcb6; color: #172e35; border-radius: .38rem; font: inherit; }
+button { font: inherit; font-weight: 650; color: white; background: #12695e; border: 0; border-radius: .4rem; padding: .7rem 1.15rem; cursor: pointer; }
+button:hover { background: #10584f; }
+:focus-visible { outline: 3px solid #248572; outline-offset: 3px; }
+footer { display: flex; align-items: center; gap: 1rem; }
+@media (max-width: 540px) {
+  .limits, .readouts { grid-template-columns: 1fr; }
+  input { max-width: none; }
+}

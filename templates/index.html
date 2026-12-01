@@ -4,12 +4,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>MathAG · AlphaProof Simulator</title>
+  <meta name="theme-color" content="#101e2b" />
+  <title>AlphaMath · Proof explorer</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
   <link rel="stylesheet" href="{{ url_for('static', filename='css/proof-graph.css') }}" />
 </head>
 
-<body>
+<body class="explorer" data-view="draft">
+  <a href="#main" class="skip-link">Skip to workspace</a>
   <div class="page">
     <dialog class="sidebar" id="sidebar" aria-labelledby="history-heading">
       <div class="sidebar-header">
@@ -24,59 +26,65 @@
     </dialog>
 
     <header class="top-bar">
-      <div class="logo">
-        <button id="menu-btn" class="icon-btn" type="button" aria-label="Open search history" aria-controls="sidebar" aria-haspopup="dialog" aria-expanded="false"><span class="history-icon" aria-hidden="true"></span></button>
-        <div class="icon">∏</div>
-        <div>
-          <div class="title">MathAG · AlphaProof</div>
-          <div class="subtitle">Automated Lean Proof Explorer</div>
-        </div>
-      </div>
-      <div class="status-group">
-        <a href="/settings">Settings</a>
-        <div id="status-indicator">STATUS: READY</div>
-        <div id="phase-indicator">PHASE: idle</div>
-        <div id="beam-indicator">ADAPTIVE BRANCHING</div>
+      <div class="top-inner">
+        <div class="logo"><span class="icon" aria-hidden="true">α</span><strong class="title">AlphaMath</strong><span class="subtitle">Proof explorer</span></div>
+        <nav class="workspace-nav" aria-label="Workspace">
+          <button id="menu-btn" type="button" aria-controls="sidebar" aria-haspopup="dialog" aria-expanded="false"><span class="history-icon" aria-hidden="true"></span>History</button>
+          <a id="settings-link" href="/settings">Settings</a>
+        </nav>
       </div>
     </header>
 
-    <main class="main">
-      <section class="input-panel">
-        <div class="input-group">
-          <label for="problem-input">Problem statement or Lean theorem header ending in <code>:= by</code></label>
-          <textarea id="problem-input" rows="4" spellcheck="false"></textarea>
-        </div>
-        <div class="model-controls">
-          <label for="model-input">Model</label>
-          <input id="model-input" list="model-list" value="{{ model }}" spellcheck="false">
-          <datalist id="model-list"></datalist>
-          <label for="reasoning-effort">Reasoning effort</label>
-          <select id="reasoning-effort">
-            <option value="">Model default</option>
-            {% for effort in reasoning_efforts %}<option value="{{ effort }}">{{ effort }}</option>{% endfor %}
-          </select>
-          <label for="service-tier">Service tier</label>
-          <select id="service-tier">
-            <option value="">Provider default</option>
-            {% for tier in service_tiers %}<option value="{{ tier }}">{{ tier }}</option>{% endfor %}
-          </select>
-          <button id="apply-model" hidden>Apply model settings</button>
-          <button id="pause-task" hidden>Pause</button>
-          <button id="stop-task" hidden>Stop task</button>
-          <small id="task-feedback" role="status"></small>
-        </div>
-        <select id="proposals" aria-label="Select a proposed Lean statement" hidden></select>
-        <button id="solve-button" class="primary">PROVE</button>
-      </section>
+    <main class="main" id="main">
+      <div class="workspace-top">
+        <section class="panel statement-panel" aria-labelledby="statement-title">
+          <div class="statement-top"><span class="section-label">Theorem</span><a id="new-search" href="/" hidden>New search <span aria-hidden="true">↗</span></a></div>
+          <h1 id="statement-title">New search</h1>
+          {% if active_search %}
+            <a class="active-search-link" href="{{ url_for('index', session=active_search.id) }}">Continue search · {{ active_search.title }}</a>
+          {% endif %}
+          {% include 'koblitz_statement.html' %}
+          <details id="statement-code" open>
+            <summary>Exact Lean source</summary>
+            <div class="input-group">
+              <label for="problem-input"><span class="draft-label">Problem statement or Lean header ending in <code>:= by</code></span><span class="session-label">Submitted statement</span></label>
+              <textarea id="problem-input" rows="6" spellcheck="false"></textarea>
+            </div>
+          </details>
+          <select id="proposals" aria-label="Select a proposed Lean statement" hidden></select>
+          <button id="solve-button" type="button" class="primary">Start proof search</button>
+        </section>
 
-      <section class="panel final-panel">
-        <div class="panel-header">Final Answer</div>
-        <div id="final-answer" class="final-answer">Awaiting solution...</div>
-      </section>
+        <section class="panel control-panel" aria-labelledby="model-heading">
+          <h2 class="panel-header" id="model-heading">Search controls</h2>
+          <div class="model-controls">
+            <div class="model-field model-name"><label for="model-input">Model</label><input id="model-input" list="model-list" value="{{ model }}" spellcheck="false"><datalist id="model-list"></datalist></div>
+            <div class="model-field"><label for="reasoning-effort">Reasoning effort</label><select id="reasoning-effort">
+              <option value="">Model default</option>
+              {% for effort in reasoning_efforts %}<option value="{{ effort }}">{{ effort }}</option>{% endfor %}
+            </select></div>
+            <div class="model-field"><label for="service-tier">Service tier</label><select id="service-tier">
+              <option value="">Provider default</option>
+              {% for tier in service_tiers %}<option value="{{ tier }}">{{ tier }}</option>{% endfor %}
+            </select></div>
+          </div>
+          <div class="control-actions">
+            <button id="apply-model" hidden>Apply model settings</button>
+            <button id="pause-task" hidden>Pause</button>
+            <button id="stop-task" hidden>Stop task</button>
+          </div>
+          <small id="task-feedback" role="status"></small>
+          <div class="status-group">
+            <div id="status-indicator">Ready</div>
+            <div id="beam-indicator">Adaptive branching</div>
+            <div id="phase-indicator" role="status"></div>
+          </div>
+        </section>
+      </div>
 
       <section class="dashboard">
         <div class="panel tree-panel">
-          <div class="panel-header">Proof tree</div>
+          <h2 class="panel-header">Proof tree</h2>
           <nav id="tree-controls" aria-label="Proof tree navigation">
             <span id="tree-range" aria-live="polite"></span>
             <button id="tree-proof" hidden>Inspect verified proof</button>
@@ -85,7 +93,7 @@
         </div>
 
         <section class="panel proof-graph-panel" aria-labelledby="graph-heading">
-          <div class="panel-header" id="graph-heading">Proof graph</div>
+          <h2 class="panel-header" id="graph-heading">Proof graph</h2>
           <div class="graph-key" aria-label="Node colors">
             <span class="open">Open</span><span class="explored">Explored</span>
             <span class="rejected">Rejected</span><span class="timed-out">Timed out</span><span class="proved">Proved</span>
@@ -97,22 +105,26 @@
         </section>
 
         <div class="panel inspector-panel">
-          <div class="panel-header">Node Inspector</div>
+          <h2 class="panel-header">Node inspector</h2>
           <div class="node-info">
             <h3 id="node-title">Problem Statement</h3>
             <div id="node-status" class="badge">PENDING</div>
             <pre id="node-details">Waiting for problem input...</pre>
             <div id="lean-panel" class="lean-panel hidden">
-              <div class="panel-header small">Lean Snippet</div>
+              <h4 class="panel-header small">Accumulated Lean code</h4>
               <pre id="node-lean-code">-- Lean code will appear here when available --</pre>
             </div>
           </div>
         </div>
 
         <div class="panel log-panel">
-          <div class="panel-header">Solver Logs</div>
+          <h2 class="panel-header">Search log</h2>
           <div id="logs" class="logs"></div>
         </div>
+      </section>
+      <section class="panel final-panel" aria-labelledby="result-heading">
+        <h2 class="panel-header" id="result-heading">Proof result</h2>
+        <div id="final-answer" class="final-answer">Awaiting search.</div>
       </section>
     </main>
   </div>

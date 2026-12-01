@@ -3,28 +3,40 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Search settings · AlphaMath</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/settings.css') }}">
 </head>
 <body>
-  <main class="settings-page">
-    <a href="/">← Proof explorer</a>
+  <header class="masthead">
+    <div><a class="brand" href="{{ url_for('index', session=session_id) }}">AlphaMath</a><span> / </span>Settings</div>
+  </header>
+  <main>
+    <a class="back" href="{{ url_for('index', session=session_id) }}">← Return to proof explorer</a>
     <h1>Search settings</h1>
-    <p id="queue-counts">{{ counts.running }} running · {{ counts.queued }} queued</p>
-    <p id="resource-counts">Lean checks {{ lean.active }} / {{ lean.limit }} · Peak {{ lean.peak }} · Model requests {{ provider.active }} / {{ provider.limit }}</p>
-    <form id="settings-form" class="panel">
-      <label for="maxConcurrent">Concurrent generations</label>
-      <input type="number" id="maxConcurrent" name="maxConcurrent" min="1" max="64" required value="{{ settings.maxConcurrent }}">
-      <p>Changes apply to queued searches and model requests immediately. Active jobs finish their current attempt.</p>
-      <fieldset>
-        <legend>Limits for new searches</legend>
-        {% for key, label, low, high in [('maxCalls','Model requests per attempt',1,100000),('maxOutputTokens','Output token ceiling per request',1,1000000),('maxNodes','New tree nodes per attempt',3,100000),('maxSeconds','Active seconds per attempt',1,604800),('maxAttempts','Maximum attempts',0,100000)] %}
-        <label for="{{ key }}">{{ label }}</label>
-        <input type="number" id="{{ key }}" name="{{ key }}" required min="{{ low }}" max="{{ high }}" value="{{ settings[key] }}">
-        {% endfor %}
-        <p>Set maximum attempts to 0 to keep trying until the proof passes Lean, you stop the task, or a permanent error needs attention. Each attempt can incur new provider charges.</p>
-      </fieldset>
-      <button class="primary" type="submit">Save settings</button>
-      <span role="status" id="settings-feedback"></span>
+    <section class="activity" aria-labelledby="activity-heading">
+      <h2 id="activity-heading">Live activity</h2>
+      <div class="readouts">
+        <div><h3>Search queue</h3><p id="queue-counts">{{ counts.running }} running · {{ counts.queued }} queued</p></div>
+        <div><h3>Resource use</h3><p id="resource-counts">Lean checks {{ lean.active }} / {{ lean.limit }} · Peak {{ lean.peak }} · Model requests {{ provider.active }} / {{ provider.limit }}</p></div>
+      </div>
+    </section>
+    <form id="settings-form">
+      <section aria-labelledby="generation-heading">
+        <h2 id="generation-heading">Parallel generation</h2>
+        <p>Changes apply to queued searches and model requests immediately.</p>
+        <label for="maxConcurrent">Concurrent generations</label>
+        <input type="number" id="maxConcurrent" name="maxConcurrent" min="1" max="64" required value="{{ settings.maxConcurrent }}">
+      </section>
+      <section aria-labelledby="limits-heading">
+        <h2 id="limits-heading">Limits for new searches</h2>
+        <div class="limits">
+          {% for key, label, low, high in [('maxCalls','Model requests per attempt',1,100000),('maxOutputTokens','Output tokens per request',1,1000000),('maxNodes','New tree nodes per attempt',3,100000),('maxSeconds','Active seconds per attempt',1,604800),('maxAttempts','Maximum attempts',0,100000)] %}
+          <div><label for="{{ key }}">{{ label }}</label>
+          <input type="number" id="{{ key }}" name="{{ key }}" required min="{{ low }}" max="{{ high }}" value="{{ settings[key] }}"></div>
+          {% endfor %}
+        </div>
+        <p>Use 0 for unlimited attempts. Each attempt can incur provider charges.</p>
+      </section>
+      <footer><button type="submit">Save settings</button><span role="status" id="settings-feedback"></span></footer>
     </form>
   </main>
   <script type="module" src="{{ url_for('static', filename='js/settings.js') }}"></script>
