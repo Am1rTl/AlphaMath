@@ -602,19 +602,18 @@ class SearchManager:
             return False
         pending = [n for n in goals if n.status == "pending"]
         candidates = [n for n in pending if n.proposals] or pending or goals
-        anchor = min(candidates, key=lambda n: (n.visits, -n.depth, n.id))
-        anchor.status = "pending"
-        parent_id = anchor.parent_id
-        while parent_id:
-            parent = session.nodes[parent_id]
-            parent.status = "expanded"
-            parent_id = parent.parent_id
+        if pending:
+            self._reopen_goals(session, candidates, 1)
+        else:
+            width = min(provider_slots.snapshot()["limit"], session.budget.max_calls)
+            self._reopen_goals(session, candidates, width)
         previous = report["usage"]
         totals = report.setdefault("previousAttempts", {"calls": 0, "tokens": 0, "elapsedSeconds": 0})
         for key in totals:
             totals[key] += previous[key]
         made_progress = len(session.nodes) > max(2, report.get("roundStartNodes", 0))
-        delay = 0 if made_progress else min(60, 2 ** min(attempt, 6))
+        budget_limited = isinstance(report.get("reason"), str) and ("limit reached" in report["reason"] or "deferring model requests" in report["reason"])
+        delay = 0 if made_progress or (budget_limited and previous["calls"]) else min(60, 2 ** min(attempt, 6))
         report.update(attempt=attempt + 1, roundStartNodes=len(session.nodes),
                       reportedCost=0, costReports=0, retryAt=time.time() + max(delay, minimum_delay))
         report["usage"] = dict(previous, elapsedSeconds=0, calls=0, tokens=0, costUSD=0)
@@ -624,6 +623,29 @@ class SearchManager:
         session.logs[:] = session.logs[-500:]
         session.status = "queued"
         return True
+
+    @staticmethod
+    def _reopen_goals(session, candidates, limit):
+        """Reopen independent goals when the previous frontier is exhausted."""
+        selected = set()
+        ancestors = set()
+        for goal in sorted(candidates, key=lambda node: (node.visits, -node.depth, node.id)):
+            if goal.id in ancestors:
+                continue
+            path = []
+            node = goal
+            while node.parent_id:
+                node = session.nodes[node.parent_id]
+                path.append(node)
+            if any(parent.id in selected for parent in path):
+                continue
+            selected.add(goal.id)
+            goal.status = "pending"
+            for parent in path:
+                parent.status = "expanded"
+                ancestors.add(parent.id)
+            if len(selected) >= limit:
+                break
 
     def _search_loop(self, session: SearchSession) -> None:
         token = active_budget.set(session.budget)

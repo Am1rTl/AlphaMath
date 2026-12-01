@@ -186,6 +186,22 @@ class TestSearchLogic(unittest.TestCase):
         self.assertEqual(self.session.nodes["slow"].status, "pending")
         self.assertEqual(self.session.report["lastProviderGoal"], "slow")
 
+    def test_exhausted_frontier_reopens_distinct_branches_with_saved_history(self):
+        self.root.status = "failed"
+        first = SearchNode("a", "root", 1, "a", "", "failed", 1, goal_state="⊢ A")
+        sibling = SearchNode("b", "root", 1, "b", "", "failed", 1, goal_state="⊢ B")
+        deep = SearchNode("deep", "a", 2, "deep", "", "failed", 1, goal_state="⊢ C", tried=["simp"])
+        first.children.append(deep.id)
+        self.root.children.extend([first.id, sibling.id])
+        self.session.nodes.update({node.id: node for node in (first, sibling, deep)})
+        self.session.report.update(maxAttempts=0, usage=self.session.budget.snapshot())
+        with patch("search_manager.provider_slots", GenerationSlots(3)):
+            self.assertTrue(self.manager._retry_attempt(self.session))
+        self.assertEqual(self.session.status, "queued")
+        self.assertEqual((self.root.status, first.status, sibling.status, deep.status),
+                         ("expanded", "expanded", "pending", "pending"))
+        self.assertEqual(deep.tried, ["simp"])
+
     def test_exhausted_subtree(self):
         self.root.status = "expanded"
         for name, parent, status in [("a", "root", "expanded"), ("b", "a", "failed"),
