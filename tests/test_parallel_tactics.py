@@ -137,6 +137,41 @@ class TestParallelTactics(unittest.TestCase):
             self.assertEqual(nodes[goal].status, "pending")
             self.assertEqual(nodes[goal].proposals, [{"tactic": goal}])
 
+    def test_saved_lean_check_runs_while_other_goal_requests_tactics(self):
+        manager = SearchManager.__new__(SearchManager)
+        manager._save_session_to_db = Mock()
+        manager._retrieve_hints = Mock(return_value=[])
+        manager.queue = Mock()
+        manager.queue.has_ready_waiter.return_value = False
+        root = SearchNode("root", None, 0, "root", "", "expanded", 1, children=["saved", "open"])
+        saved = SearchNode("saved", "root", 2, "saved", "", "pending", 1,
+                           lean_code="theorem t : True := by", proposals=["saved_step"])
+        opened = SearchNode("open", "root", 2, "open", "", "pending", 1,
+                            lean_code="theorem t : True := by", goal_state="⊢ True")
+        session = SearchSession("s", "", "running", root_id="root",
+                                nodes={node.id: node for node in (root, saved, opened)},
+                                budget=SearchBudget(max_calls=1, max_nodes=4), lean=Mock())
+        overlap = threading.Barrier(2)
+        slots = GenerationSlots(1)
+
+        def propose(*args, **kwargs):
+            with slots.slot():
+                active_budget.get().before_model()
+                overlap.wait(timeout=3)
+                return ["open_step"]
+
+        def verify(text, timeout):
+            self.assertTrue(text.endswith("saved_step"))
+            overlap.wait(timeout=3)
+            return True, "", "⊢ True"
+
+        session.lean.verify.side_effect = verify
+        with patch("search_manager.provider_slots", slots), \
+                patch("search_manager.generate_next_tactic", side_effect=propose):
+            manager._search_loop(session)
+        session.lean.verify.assert_called_once()
+        self.assertEqual(opened.proposals, [{"tactic": "open_step"}])
+
     def test_spare_call_yields_to_an_ordinary_waiter(self):
         slots = GenerationSlots(1)
         with ThreadPoolExecutor(max_workers=1) as pool, slots.slot():

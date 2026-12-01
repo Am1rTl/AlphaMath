@@ -737,11 +737,14 @@ class SearchManager:
 
     def _expand_frontier(self, session, first, deferred, last_failure):
         """Fill spare requests with distinct goals and commit returned tactics on this worker."""
-        if not self._needs_tactics(first) or session.budget.calls_left() < 2:
+        saved_first = bool(first.proposals)
+        if not saved_first and not self._needs_tactics(first):
+            return False, last_failure
+        if session.budget.calls_left() < (1 if saved_first else 2):
             return False, last_failure
         if len(session.nodes) - session.report.get("roundStartNodes", 0) >= session.budget.max_nodes:
             return False, last_failure
-        if not provider_slots.extra_capacity() or self.queue.has_ready_waiter():
+        if not provider_slots.extra_capacity(reserve_primary=not saved_first) or self.queue.has_ready_waiter():
             return False, last_failure
         second = self._find_tactic_goal(session, deferred | {first.id})
         if second is None:
@@ -771,8 +774,18 @@ class SearchManager:
                     submit(node, True)
                     avoid.add(node.id)
 
-            submit(first, False)
-            submit(second, True)
+            if saved_first:
+                submit(second, True)
+                refill({first.id})
+                try:
+                    self._expand_node(session, first)
+                except BudgetExceeded as exc:
+                    blocking_error = exc
+                else:
+                    self._reward_expansion(session, first)
+            else:
+                submit(first, False)
+                submit(second, True)
             while pending:
                 if not any(future.done() for future in pending):
                     refill()

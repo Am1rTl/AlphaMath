@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from research import BudgetExceeded, SearchBudget
 from openrouter_client import TransientProviderError
+from generation_limits import GenerationSlots
 from lean_limits import LeanSlots
 from search_manager import SearchManager, SearchNode, SearchSession
 
@@ -178,7 +179,8 @@ class TestSearchLogic(unittest.TestCase):
                 raise TransientProviderError("Provider read timed out")
             session.stop_event.set()
 
-        with patch.object(self.manager, "_expand_node", side_effect=expand):
+        with patch.object(self.manager, "_expand_node", side_effect=expand), \
+                patch("search_manager.provider_slots", GenerationSlots(1)):
             self.manager._search_loop(self.session)
         self.assertEqual(seen, ["slow", "ready"])
         self.assertEqual(self.session.nodes["slow"].status, "pending")
