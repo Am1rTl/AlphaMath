@@ -11,6 +11,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from generation_limits import GenerationSlots, NoSpareSlot, spare_proposal
 from lean_limits import LeanSlots
+from lean_server import LEAN_TIMEOUT
 from openrouter_client import ProviderReadTimeout, TransientProviderError
 from research import BudgetExceeded, SearchBudget, active_budget
 from search_manager import SearchManager, SearchNode, SearchSession
@@ -208,6 +209,50 @@ class TestParallelTactics(unittest.TestCase):
         self.assertEqual(len(session.nodes), 5)
         self.assertEqual(session.report.get("reason"), "Node limit reached")
         self.assertEqual([session.nodes[node.children[0]].name for node in nodes], ["step_a", "step_b"])
+
+    def test_deferred_lean_retry_keeps_other_checks_running(self):
+        manager = SearchManager.__new__(SearchManager)
+        manager._save_session_to_db = Mock()
+        manager.queue = Mock()
+        manager.queue.has_ready_waiter.return_value = False
+        root = SearchNode("root", None, 0, "root", "", "expanded", 1, children=["slow", "ready", "generating"])
+        slow, ready, generating = [
+            SearchNode(name, "root", 2, name, "", "pending", 1,
+                       lean_code="theorem t : True := by", goal_state=name)
+            for name in root.children
+        ]
+        slow.proposals = [{"tactic": "slow"}]
+        ready.proposals = [{"tactic": "ready"}]
+        budget = SearchBudget()
+        session = SearchSession("s", "", "running", root_id="root", budget=budget, lean=Mock(),
+                                nodes={node.id: node for node in (root, slow, ready, generating)},
+                                report={"maxAttempts": 0})
+        model_started = threading.Event()
+        ready_checked = threading.Event()
+
+        def propose(*args):
+            model_started.set()
+            self.assertTrue(ready_checked.wait(3), "A deferred retry blocked an independent Lean check")
+            return []
+
+        def verify(text, timeout):
+            if text.endswith("slow"):
+                return False, LEAN_TIMEOUT, ""
+            self.assertTrue(text.endswith("ready"))
+            self.assertTrue(model_started.wait(3))
+            ready_checked.set()
+            return True, "Open goals", "⊢ True"
+
+        session.lean.verify.side_effect = verify
+        with patch.object(budget, "remaining", return_value=30), \
+                patch.object(manager, "_request_tactics", side_effect=propose), \
+                patch("search_manager.provider_slots", GenerationSlots(1)), \
+                patch("search_manager.lean_slots", LeanSlots(1)), \
+                self.assertRaisesRegex(BudgetExceeded, "Deferring Lean retry"):
+            manager._expand_frontier(session, slow, set(), None)
+        self.assertEqual(slow.proposals, [{"tactic": "slow", "_leanRetries": ["check"]}])
+        self.assertEqual(session.nodes[ready.children[0]].name, "ready")
+        self.assertEqual(session.lean.verify.call_count, 2)
 
     def test_spare_call_yields_to_an_ordinary_waiter(self):
         slots = GenerationSlots(1)

@@ -176,8 +176,12 @@ function showResources(data) {
 
   let detail = "";
   if (data?.status === "running") {
-    if (search?.readyLean && resources.lean.active >= resources.lean.limit) {
+    if (search?.readyLean && search.leanWaitReason) {
+      detail = `Queued Lean checks are on hold. ${search.leanWaitReason}.`;
+    } else if (search?.readyLean && resources.lean.active >= resources.lean.limit) {
       detail = "Queued Lean checks are waiting for an available slot.";
+    } else if (search?.leanRetryDeferred) {
+      detail = "A timed-out Lean check will retry in the next attempt.";
     } else if (search && !search.readyLean && !search.checksInFlight && search.modelInFlight) {
       detail = "Lean is waiting for candidates from the model.";
     } else if (hasCallCounts && usage.calls >= usage.callsLimit) {

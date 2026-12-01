@@ -52,6 +52,13 @@ ALTERNATIVE_TACTIC_PROMPTS = (
 
 
 
+class LeanRetryDeferred(BudgetExceeded):
+    """A timed-out candidate needs a new attempt for its retry."""
+
+    def __init__(self):
+        super().__init__("Deferring Lean retry to the next attempt")
+
+
 def _node_id() -> str:
     return uuid.uuid4().hex
 
@@ -816,6 +823,7 @@ class SearchManager:
         declined = set()
         blocked_model = None
         blocked_lean = None
+        deferred_retry = None
         last_save = time.monotonic()
         try:
             with ThreadPoolExecutor(max_workers=MAX_PROVIDER_CONCURRENCY, thread_name_prefix="frontier") as provider_pool, \
@@ -825,7 +833,8 @@ class SearchManager:
                     models[future] = node
 
                 def refill_models():
-                    if blocked_model or blocked_lean or session.status != "running" or self.queue.has_ready_waiter():
+                    if (blocked_model or deferred_retry or session.status != "running"
+                            or self.queue.has_ready_waiter()):
                         return
                     if self._node_capacity(session) <= len(checks):
                         return
@@ -861,6 +870,10 @@ class SearchManager:
                                 saved.append(node)
                                 continue
                             self._commit_lean_check(session, node, *checked)
+                        except LeanRetryDeferred as exc:
+                            # Keep this proposal on its branch for the next attempt.
+                            # Other branches can use the time left in this one.
+                            deferred_retry = exc
                         except BudgetExceeded as exc:
                             blocked_lean = exc
                         else:
@@ -904,13 +917,17 @@ class SearchManager:
                         elif session.status == "running":
                             self._finish_frontier_node(session, node)
 
+                    node_capacity = self._node_capacity(session)
                     if session.status == "running" and not session.stop_event.is_set() and not blocked_lean:
                         refill_models()
-                        available = min(lean_slots.limit, self._node_capacity(session)) - len(checks)
+                        available = min(lean_slots.limit, node_capacity) - len(checks)
                         for _ in range(min(len(saved), available)):
                             node = saved.popleft()
                             checks[lean_pool.submit(self._initial_lean_check, session, node, node.proposals[0])] = node
-                    self._record_search_activity(session, models, checks, saved)
+                    wait_reason = str(blocked_lean) if blocked_lean else ""
+                    if node_capacity <= 0:
+                        wait_reason = "Node limit reached"
+                    self._record_search_activity(session, models, checks, saved, wait_reason, deferred_retry is not None)
                     if time.monotonic() - last_save >= 2:
                         self._save_session_to_db(session)
                         last_save = time.monotonic()
@@ -927,6 +944,8 @@ class SearchManager:
                 raise blocked_lean
             if saved and self._node_capacity(session) <= 0:
                 raise BudgetExceeded("Node limit reached")
+            if deferred_retry:
+                raise deferred_retry
             if blocked_model:
                 raise blocked_model
         return True, last_failure
@@ -944,7 +963,7 @@ class SearchManager:
         remaining = session.budget.remaining()
         limit = session.report.get("maxAttempts", 1)
         if remaining < min(60, session.budget.max_seconds) and (not limit or session.report.get("attempt", 1) < limit):
-            raise BudgetExceeded("Deferring Lean retry to the next attempt")
+            raise LeanRetryDeferred()
         return True
 
     @staticmethod
@@ -959,10 +978,11 @@ class SearchManager:
         self._reward_expansion(session, node)
 
     @staticmethod
-    def _record_search_activity(session, models, checks, saved):
+    def _record_search_activity(session, models, checks, saved, lean_wait_reason, lean_retry_deferred):
         queued = sum(len(node.proposals) for node in saved)
         queued += sum(max(0, len(node.proposals) - 1) for node in checks.values())
-        session.activity = {"modelInFlight": len(models), "checksInFlight": len(checks), "readyLean": queued}
+        session.activity = {"modelInFlight": len(models), "checksInFlight": len(checks), "readyLean": queued,
+                            "leanWaitReason": lean_wait_reason, "leanRetryDeferred": lean_retry_deferred}
 
     def _tactic_request_context(self, session, node):
         # [FIX] RAG: Ищем подсказки на основе текущей цели (goal_state)
@@ -1119,7 +1139,7 @@ class SearchManager:
         max_attempts = session.report.get("maxAttempts", 1)
         another_attempt = not max_attempts or session.report.get("attempt", 1) < max_attempts
         if remaining < min(limit, session.budget.max_seconds) and another_attempt:
-            raise BudgetExceeded("Deferring Lean retry to the next attempt")
+            raise LeanRetryDeferred()
         return check(min(limit, remaining))
 
     @staticmethod
