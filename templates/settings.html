@@ -20,6 +20,24 @@
         <div><h3>Reused Lean work</h3><p id="lean-reuse-counts">{{ lean_execution.cache.hits }} cached results · {{ lean_execution.workerReuses }} warm checks · {{ lean_execution.workers }} retained workers</p></div>
       </div>
     </section>
+    {% if session_id %}
+    <form id="search-output-form" data-session="{{ session_id }}">
+      <section aria-labelledby="search-output-heading">
+        <h2 id="search-output-heading">Output limit for this search</h2>
+        <div class="limits">
+          <div>
+            <label for="search-output-tokens">Output token ceiling per request</label>
+            <input type="number" id="search-output-tokens" min="1" max="1000000" required disabled aria-describedby="search-output-current search-output-help">
+          </div>
+          <div>
+            <p id="search-output-current" role="status">Loading current limit…</p>
+            <p id="search-output-help">Applies as new model requests start. Individual requests can use less.</p>
+          </div>
+        </div>
+      </section>
+      <footer><button type="submit" disabled>Apply to this search</button><span role="status" id="search-output-feedback"></span></footer>
+    </form>
+    {% endif %}
     <form id="settings-form">
       <section aria-labelledby="concurrency-heading">
         <h2 id="concurrency-heading">Concurrency</h2>
@@ -49,7 +67,7 @@
       <section aria-labelledby="limits-heading">
         <h2 id="limits-heading">Limits for new searches</h2>
         <div class="limits">
-          {% for key, label, low, high in [('maxCalls','Model requests per attempt',1,100000),('maxOutputTokens','Output tokens per request',1,1000000),('maxNodes','New tree nodes per attempt',3,100000),('maxSeconds','Active seconds per attempt',1,604800),('maxAttempts','Maximum attempts',0,100000)] %}
+          {% for key, label, low, high in [('maxCalls','Model requests per attempt',1,100000),('maxOutputTokens','Output token ceiling per request',1,1000000),('maxNodes','New tree nodes per attempt',3,100000),('maxSeconds','Active seconds per attempt',1,604800),('maxAttempts','Maximum attempts',0,100000)] %}
           <div><label for="{{ key }}">{{ label }}</label>
           <input type="number" id="{{ key }}" name="{{ key }}" required min="{{ low }}" max="{{ high }}" value="{{ settings[key] }}"></div>
           {% endfor %}

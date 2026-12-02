@@ -2,6 +2,7 @@
 from contextlib import ExitStack, closing
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -134,6 +135,19 @@ class TestProofResults(unittest.TestCase):
         self.assertEqual(self.manager.serialize_session(restored)["proof"], proof)
         self.assertEqual(restored.status, "completed")
         self.assertEqual(restored.final_answer, proof["leanCode"])
+
+    def test_verified_source_is_exported_and_restored_from_the_database(self):
+        results = self.db.parent / "results"
+        results.mkdir()
+        with patch.dict(os.environ, {"ALPHAMATH_RESULTS_DIR": str(results)}):
+            task = self._start()
+            self._join(task)
+            proof = self._assert_proof(task)
+            artifact = results / f"{task.id}.lean"
+            self.assertEqual(artifact.read_bytes(), proof["leanCode"].encode("utf-8"))
+            artifact.unlink()
+            self.manager.recover()
+            self.assertEqual(artifact.read_bytes(), proof["leanCode"].encode("utf-8"))
 
     def test_successful_inflight_audit_completes_a_pausing_search(self):
         entered, release = self._block(self.lean.audit, (True, self.axiom_report))

@@ -3,6 +3,7 @@ from collections import deque
 from contextlib import closing
 import threading
 import time
+import tempfile
 import uuid
 import sqlite3
 import json
@@ -226,6 +227,14 @@ class SearchManager:
         return asdict(updated)
 
     def recover(self):
+        if os.getenv("ALPHAMATH_RESULTS_DIR"):
+            with closing(sqlite3.connect(DB_PATH)) as conn:
+                proofs = conn.execute("""SELECT id, metadata FROM sessions
+                    WHERE status='completed' AND json_type(metadata, '$.proof')='object'""").fetchall()
+            for session_id, metadata in proofs:
+                proof = self._proof_from_report(json.loads(metadata))
+                if proof:
+                    self._export_proof(session_id, proof["leanCode"])
         with closing(sqlite3.connect(DB_PATH)) as conn:
             rows = conn.execute("""SELECT id,status FROM sessions
                 WHERE status IN ('queued','running','pausing') AND json_extract(metadata,'$.scheduled')=1
@@ -561,6 +570,19 @@ class SearchManager:
                              (max_calls, session.id))
             session.budget.set_max_calls(max_calls)
             session.report["usage"] = dict(usage, callsLimit=max_calls)
+            return session.status
+
+    def update_output_limit(self, session, max_output_tokens):
+        with session.control_lock:
+            if session.deleted or session.status not in {"queued", "running", "pausing", "paused"}:
+                raise ValueError(f"Cannot change the output limit for a session with status {session.status}")
+            if not isinstance(session.report.get("usage"), dict):
+                raise ValueError("This session has no model budget")
+            with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+                conn.execute("UPDATE sessions SET metadata = json_set(metadata, '$.outputTokensLimit', ?) WHERE id = ?",
+                             (max_output_tokens, session.id))
+            session.budget.max_output_tokens = max_output_tokens
+            session.report["outputTokensLimit"] = max_output_tokens
             return session.status
 
     def update_search(self, session, command, model=None, reasoning_effort=None, service_tier=None):
@@ -1374,6 +1396,29 @@ class SearchManager:
             pass
         return environment
 
+    def _export_proof(self, session_id, lean_code):
+        directory = os.getenv("ALPHAMATH_RESULTS_DIR")
+        if not directory or not re.fullmatch(r"[a-f0-9]{32}", session_id):
+            return
+        path = Path(directory) / f"{session_id}.lean"
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as report:
+                temporary = Path(report.name)
+                report.write(lean_code.encode("utf-8"))
+                report.flush()
+                os.fsync(report.fileno())
+            temporary.replace(path)
+        except OSError as exc:
+            if self.logger:
+                self.logger.warning("Could not export verified proof %s: %s", session_id, exc)
+        finally:
+            if temporary:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _publish_proof(self, session, node, statement, axioms):
         """Durably commit the checked artifact before optional explanation work."""
         proof = dict(version=1, nodeId=node.id, statement=statement,
@@ -1402,6 +1447,7 @@ class SearchManager:
             session.stop_event.set()
             session.logs.append(_log_entry("Verified Lean proof saved. Generating an optional explanation.", "success"))
             self._save_session_to_db(session)
+            self._export_proof(session.id, node.lean_code)
 
         try:
             explanation = explain_proof_to_human(session.problem, node.lean_code)

@@ -8,12 +8,39 @@ from unittest.mock import patch
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from openrouter_client import OpenRouterClient, PermanentProviderError, ProviderReadTimeout, TransientProviderError
-from generation_limits import GenerationSlots
+from openrouter_client import (OpenRouterClient, OutputLimitReached, PermanentProviderError, ProviderReadTimeout,
+                               TransientProviderError, available_models)
+from generation_limits import GenerationSlots, spare_proposal
 from research import BudgetExceeded, SearchBudget, active_budget
 
 
 class TestResponsesClient(unittest.TestCase):
+    @patch.dict(os.environ, {"LLM_WIRE_API": "chat_completions", "LLM_TACTIC_FULL_OUTPUT": "1"})
+    @patch("openrouter_client.httpx.post")
+    def test_chat_tactics_can_start_with_full_output_allowance(self, post):
+        post.return_value = httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        token = active_budget.set(SearchBudget(max_output_tokens=8192))
+        try:
+            self.assertEqual(OpenRouterClient(api_key="test").chat([], retry_read_timeout=False), "ok")
+        finally:
+            active_budget.reset(token)
+        self.assertEqual(post.call_args.kwargs["json"]["max_tokens"], 8192)
+
+    @patch.dict(os.environ, {"LLM_WIRE_API": "chat_completions", "LLM_TACTIC_FULL_OUTPUT": "1"})
+    @patch("openrouter_client.httpx.post")
+    def test_truncation_reports_requested_and_provider_counted_output(self, post):
+        post.return_value = httpx.Response(200, json={
+            "choices": [{"finish_reason": "length"}],
+            "usage": {"completion_tokens": 8192, "total_tokens": 9200},
+        })
+        token = active_budget.set(SearchBudget(max_output_tokens=16000))
+        try:
+            with self.assertRaisesRegex(OutputLimitReached, "requested 16000 output tokens, provider reported 8192"):
+                OpenRouterClient(api_key="test").chat([], retry_read_timeout=False)
+        finally:
+            active_budget.reset(token)
+        post.assert_called_once()
+
     @patch.dict(os.environ, {"LLM_WIRE_API": "responses", "LLM_RESPONSES_TIMEOUT_SECONDS": "180"})
     @patch("openrouter_client.httpx.post")
     def test_long_responses_preserve_preview_and_attempt_deadlines(self, post):
@@ -243,3 +270,68 @@ class TestResponsesClient(unittest.TestCase):
                     active_budget.reset(token)
                 self.assertEqual(budget.calls, 1)
         sleep.assert_not_called()
+
+    @patch.dict(os.environ, {"LLM_WIRE_API": "chat_completions", "LLM_CHAT_TIMEOUT_SECONDS": "600",
+                            "OPENROUTER_BASE_URL": "https://primary.example/v1/",
+                            "OPENROUTER_FALLBACK_BASE_URL": "https://mirror.example/v1/"})
+    @patch("openrouter_client.time.sleep")
+    @patch("openrouter_client.httpx.post")
+    def test_chat_read_timeout_fails_over_for_a_background_tactic(self, post, sleep):
+        post.side_effect = [
+            httpx.ReadTimeout("primary timeout"),
+            httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}],
+                                      "usage": {"total_tokens": 15}}),
+        ]
+        budget = SearchBudget(max_calls=2, max_seconds=1800)
+        token = active_budget.set(budget)
+        spare = spare_proposal.set(True)
+        try:
+            self.assertEqual(OpenRouterClient(api_key="test").chat([], retry_read_timeout=False), "ok")
+        finally:
+            spare_proposal.reset(spare)
+            active_budget.reset(token)
+        self.assertEqual([call.args[0] for call in post.call_args_list], [
+            "https://primary.example/v1/chat/completions",
+            "https://mirror.example/v1/chat/completions",
+        ])
+        self.assertEqual([call.kwargs["timeout"].read for call in post.call_args_list], [600, 600])
+        self.assertEqual((budget.calls, budget.tokens), (2, 15))
+        sleep.assert_called_once()
+
+    @patch.dict(os.environ, {"LLM_WIRE_API": "chat_completions", "LLM_CHAT_TIMEOUT_SECONDS": "600"})
+    @patch("openrouter_client.httpx.post")
+    def test_configured_chat_does_not_consume_a_call_at_the_end_of_an_attempt(self, post):
+        budget = SearchBudget(max_seconds=1800, started=time.monotonic() - 1500)
+        token = active_budget.set(budget)
+        try:
+            with self.assertRaisesRegex(BudgetExceeded, "deferring model requests"):
+                OpenRouterClient(api_key="test").chat([], retry_read_timeout=False)
+        finally:
+            active_budget.reset(token)
+        self.assertEqual(budget.calls, 0)
+        post.assert_not_called()
+
+    @patch.dict(os.environ, {"LLM_WIRE_API": "chat_completions",
+                            "OPENROUTER_FALLBACK_BASE_URL": "https://mirror.example/v1"})
+    @patch("openrouter_client.time.sleep")
+    @patch("openrouter_client.httpx.post", return_value=httpx.Response(401))
+    def test_invalid_key_does_not_send_a_request_to_the_mirror(self, post, sleep):
+        with self.assertRaises(PermanentProviderError):
+            OpenRouterClient(api_key="test", base_url="https://primary.example/v1").chat([])
+        self.assertEqual(post.call_args.args[0], "https://primary.example/v1/chat/completions")
+        post.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch.dict(os.environ, {"OPENROUTER_BASE_URL": "https://primary.example/v1",
+                            "OPENROUTER_FALLBACK_BASE_URL": "https://mirror.example/v1"})
+    @patch("openrouter_client.httpx.get")
+    def test_model_catalog_falls_back_to_the_mirror(self, get):
+        get.side_effect = [
+            httpx.Response(503, request=httpx.Request("GET", "https://primary.example/v1/models")),
+            httpx.Response(200, request=httpx.Request("GET", "https://mirror.example/v1/models"),
+                           json={"data": [{"id": "test"}]}),
+        ]
+        self.assertEqual(available_models(), ["test"])
+        self.assertEqual([call.args[0] for call in get.call_args_list], [
+            "https://primary.example/v1/models", "https://mirror.example/v1/models",
+        ])

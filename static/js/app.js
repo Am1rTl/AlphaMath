@@ -166,6 +166,7 @@ function showResources(data) {
   const resources = data?.resources;
   const search = resources?.search;
   const usage = data?.report?.usage;
+  const outputLimit = data?.report?.outputTokensLimit;
   const hasCallCounts = Number.isInteger(usage?.calls) && Number.isInteger(usage?.callsLimit);
   byId("search-resources").textContent = resources ?
     `Server-wide · Lean ${resources.lean.active}/${resources.lean.limit} · Model ${resources.model.active}/${resources.model.limit}` : "";
@@ -173,6 +174,8 @@ function showResources(data) {
     `This search · Lean queued ${search.readyLean} · Lean in flight ${search.checksInFlight} · Model in flight ${search.modelInFlight}` : "";
   byId("search-call-budget").textContent = hasCallCounts ?
     `Model calls this attempt ${usage.calls}/${usage.callsLimit}` : "";
+  byId("search-output-limit").textContent = Number.isInteger(outputLimit)
+    ? `Output ceiling ${outputLimit.toLocaleString()} tokens per model request` : "";
 
   let detail = "";
   if (data?.status === "running") {

@@ -8,6 +8,7 @@ from lean_limits import DEFAULT_LEAN_CHECK_SECONDS, MAX_LEAN_CHECK_SECONDS, MIN_
 
 MAX_PROVIDER_CONCURRENCY = 64
 MAX_MODEL_CALLS_PER_ATTEMPT = 100000
+MAX_OUTPUT_TOKENS_PER_REQUEST = 1000000
 
 
 @dataclass(frozen=True)
@@ -31,7 +32,8 @@ class SearchSettings:
             minimum = {"maxNodes": 3, "maxAttempts": 0, "maxConcurrentLean": 0,
                        "leanCheckSeconds": MIN_LEAN_CHECK_SECONDS}.get(key, 1)
             maximum = {"maxConcurrent": MAX_PROVIDER_CONCURRENCY, "maxConcurrentLean": lean_capacity,
-                       "maxCalls": MAX_MODEL_CALLS_PER_ATTEMPT, "maxOutputTokens": 1000000, "maxNodes": 100000,
+                       "maxCalls": MAX_MODEL_CALLS_PER_ATTEMPT, "maxOutputTokens": MAX_OUTPUT_TOKENS_PER_REQUEST,
+                       "maxNodes": 100000,
                        "maxSeconds": 604800, "maxAttempts": 100000, "leanCheckSeconds": MAX_LEAN_CHECK_SECONDS}[key]
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")

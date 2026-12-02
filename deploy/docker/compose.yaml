@@ -1,0 +1,39 @@
+services:
+  alphamath:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: alphamath:local
+    user: "${ALPHAMATH_UID:-1000}:${ALPHAMATH_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    cpus: 4.0
+    mem_limit: 10g
+    memswap_limit: 10g
+    pids_limit: 256
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - path: ${ALPHAMATH_HOME:-/home/amir/math}/config/alphamath.env
+        format: raw
+    environment:
+      ALPHAMATH_DB: /var/lib/alphamath/sessions.db
+      ALPHAMATH_REQUIRE_AUTH: "1"
+      ALPHAMATH_RESULTS_DIR: /results
+      ALPHAMATH_LEAN_MODE: incremental
+      HOME: /var/lib/alphamath
+    ports:
+      - "127.0.0.1:${ALPHAMATH_PORT:-8750}:8750"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    volumes:
+      - ${ALPHAMATH_HOME:-/home/amir/math}/data:/var/lib/alphamath
+      - ${ALPHAMATH_HOME:-/home/amir/math}/results:/results
+      - ${ALPHAMATH_HOME:-/home/amir/math}/runtime/lean:/opt/lean:ro
+      - ${ALPHAMATH_HOME:-/home/amir/math}/runtime/lake:/app/Lean/.lake:ro
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,9 @@
+.git
+.env
+.venv
+__pycache__
+**/__pycache__
+Lean/.lake
+*.db
+*.sqlite*
+backend/mathlib_index.npy

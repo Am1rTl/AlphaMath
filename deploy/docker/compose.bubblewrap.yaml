@@ -1,0 +1,5 @@
+services:
+  alphamath:
+    security_opt:
+      - apparmor=${ALPHAMATH_APPARMOR_PROFILE:-alphamath-docker}
+      - seccomp=${ALPHAMATH_HOME:-/home/amir/math}/config/seccomp.json

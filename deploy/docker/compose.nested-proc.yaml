@@ -1,0 +1,4 @@
+services:
+  alphamath:
+    security_opt:
+      - systempaths=unconfined

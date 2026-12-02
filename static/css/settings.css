@@ -21,6 +21,7 @@ h3 { margin: 0; color: #c8d6d9; }
 .readouts { display: grid; grid-template-columns: 1fr 2fr; gap: .85rem 2rem; margin-top: 1rem; }
 .readouts p { margin: .45rem 0 0; line-height: 1.6; font-variant-numeric: tabular-nums; }
 form { background: #fff; border: 1px solid #d6dcda; }
+form + form { margin-top: 1rem; }
 form section, footer { padding: clamp(1rem, 3vw, 1.75rem); }
 form section + section, footer { border-top: 1px solid #d6dcda; }
 form p { color: #4a605e; line-height: 1.6; margin: .5rem 0 1rem; }
@@ -32,6 +33,7 @@ button { font: inherit; font-weight: 650; color: white; background: #12695e; bor
 button:hover { background: #10584f; }
 button.secondary { color: #12695e; background: #edf5f1; }
 button.secondary:hover { background: #dfede6; }
+button:disabled { opacity: .55; cursor: default; }
 .session-call-limit { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 :focus-visible { outline: 3px solid #248572; outline-offset: 3px; }
 footer { display: flex; align-items: center; gap: 1rem; }

@@ -23,13 +23,28 @@ def default_model():
     return os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash-lite-preview-09-2025")
 
 
+def provider_urls(base_url=None):
+    primary = (base_url or os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")).rstrip("/")
+    mirror = os.getenv("OPENROUTER_FALLBACK_BASE_URL", "").strip().rstrip("/")
+    return (primary, mirror) if mirror and mirror != primary else (primary,)
+
+
 def available_models():
-    base = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
     key = os.getenv("OPENROUTER_API_KEY")
-    response = httpx.get(base.rstrip("/") + "/models", timeout=5,
-                         headers={"Authorization": "Bearer " + key} if key else {})
-    response.raise_for_status()
-    return sorted({item["id"] for item in response.json()["data"] if isinstance(item.get("id"), str)})
+    headers = {"Authorization": "Bearer " + key} if key else {}
+    urls = provider_urls()
+    for index, base in enumerate(urls):
+        try:
+            response = httpx.get(base + "/models", timeout=5, headers=headers)
+            response.raise_for_status()
+            return sorted({item["id"] for item in response.json()["data"] if isinstance(item.get("id"), str)})
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if index == len(urls) - 1 or (status not in TRANSIENT_CODES and status < 500):
+                raise
+        except (httpx.TransportError, KeyError, ValueError):
+            if index == len(urls) - 1:
+                raise
 
 
 class OpenRouterError(Exception):
@@ -52,6 +67,12 @@ class ProviderReadTimeout(TransientProviderError):
 
 class OutputLimitReached(OpenRouterError):
     """Provider explicitly stopped generating because its output allowance was used."""
+
+    def __init__(self, model, requested, reported=None):
+        details = f"requested {requested} output tokens"
+        if type(reported) is int and reported >= 0:
+            details += f", provider reported {reported} output tokens"
+        super().__init__(f"{model}: provider truncated the response ({details})")
 
 
 def retry_after_seconds(response):
@@ -85,33 +106,41 @@ class OpenRouterClient:
         self.model = model or (budget.model if budget else "") or default_model()
         self.site_url = site_url or os.getenv("OPENROUTER_SITE_URL", "https://example.com")
         self.app_name = app_name or os.getenv("OPENROUTER_APP_NAME", "MathAG Agent")
-        self.base_url = base_url or os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+        self.urls = provider_urls(base_url)
         self.wire_api = os.getenv("LLM_WIRE_API", "chat_completions")
         if not self.api_key:
             raise PermanentProviderError("OPENROUTER_API_KEY is not set")
         if self.wire_api not in {"responses", "chat_completions"}:
             raise PermanentProviderError("LLM_WIRE_API must be chat_completions or responses")
 
-    def _post(self, path, payload, headers, budget, *, tactic_request=False):
-        request_limit = 45
+    def _post(self, base_url, path, payload, headers, budget, *, tactic_request=False):
+        timeout_setting, default = "LLM_CHAT_TIMEOUT_SECONDS", "45"
         if budget and path == "/responses":
-            try:
-                request_limit = float(os.getenv("LLM_RESPONSES_TIMEOUT_SECONDS", "180"))
-            except ValueError:
-                request_limit = 0
-            if not math.isfinite(request_limit) or request_limit <= 0:
-                raise PermanentProviderError("LLM_RESPONSES_TIMEOUT_SECONDS must be a positive number")
+            timeout_setting, default = "LLM_RESPONSES_TIMEOUT_SECONDS", "180"
+        elif path == "/responses":
+            # Preserve the shorter limit for standalone, unbudgeted requests.
+            timeout_setting = None
+        configured = os.getenv(timeout_setting) if timeout_setting else None
+        try:
+            request_limit = float(configured if configured is not None else default)
+        except ValueError:
+            request_limit = 0
+        if not math.isfinite(request_limit) or request_limit <= 0:
+            raise PermanentProviderError(f"{timeout_setting} must be a positive number")
         minimum_time = 0
-        if budget and path == "/responses" and tactic_request:
-            expected_time = 70 if budget.reasoning_effort in {"high", "xhigh", "max", "ultra"} else 45
-            minimum_time = min(expected_time, request_limit, budget.max_seconds / 2)
+        if budget and tactic_request:
+            if path == "/responses":
+                expected_time = 70 if budget.reasoning_effort in {"high", "xhigh", "max", "ultra"} else 45
+                minimum_time = min(expected_time, request_limit, budget.max_seconds / 2)
+            elif request_limit > 45:
+                minimum_time = min(request_limit, budget.max_seconds / 2)
         try:
             with provider_slots.slot(timeout=budget.remaining() if budget else None):
                 read_timeout = budget.before_model(request_limit, minimum_time=minimum_time) if budget else request_limit
                 connect_timeout = min(10, read_timeout)
                 timeout = httpx.Timeout(read_timeout, connect=connect_timeout, write=connect_timeout,
                                         pool=connect_timeout)
-                response = httpx.post(self.base_url.rstrip("/") + path, json=payload,
+                response = httpx.post(base_url + path, json=payload,
                                       headers=headers, timeout=timeout)
         except TimeoutError as exc:
             raise BudgetExceeded(str(exc)) from exc
@@ -146,7 +175,7 @@ class OpenRouterClient:
             pass
         raise TransientProviderError("Provider returned an invalid JSON response")
 
-    def _request(self, messages, max_tokens, *, tactic_request=False, **kwargs):
+    def _request(self, base_url, messages, max_tokens, *, tactic_request=False, **kwargs):
         budget = active_budget.get()
         is_responses = self.wire_api == "responses"
         headers = {"Authorization": "Bearer " + self.api_key}
@@ -170,14 +199,15 @@ class OpenRouterClient:
         else:
             payload.update(messages=messages, max_tokens=max_tokens)
             path = "/chat/completions"
-        result = self._post(path, {**payload, **extra}, headers, budget, tactic_request=tactic_request)
+        result = self._post(base_url, path, {**payload, **extra}, headers, budget, tactic_request=tactic_request)
         usage = result.get("usage") or {}
         if budget and isinstance(usage, dict):
             budget.record_usage(usage.get("total_tokens") or 0, usage.get("cost"))
         if is_responses:
             if (result.get("status") == "incomplete" and
                     (result.get("incomplete_details") or {}).get("reason") == "max_output_tokens"):
-                raise OutputLimitReached(f"{self.model}: response exceeded {max_tokens} output tokens")
+                reported = usage.get("output_tokens") if isinstance(usage, dict) else None
+                raise OutputLimitReached(self.model, max_tokens, reported)
             if result.get("status") != "completed":
                 code = (result.get("error") or {}).get("code")
                 if code in ("server_error", "rate_limit_exceeded"):
@@ -191,7 +221,8 @@ class OpenRouterClient:
             if not choices:
                 raise TransientProviderError("Provider returned no choices")
             if choices[0].get("finish_reason") == "length":
-                raise OutputLimitReached(f"{self.model}: response exceeded {max_tokens} output tokens")
+                reported = usage.get("completion_tokens") if isinstance(usage, dict) else None
+                raise OutputLimitReached(self.model, max_tokens, reported)
             text = (choices[0].get("message") or {}).get("content")
             if isinstance(text, list):
                 text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
@@ -208,33 +239,42 @@ class OpenRouterClient:
         if limit < 1:
             raise PermanentProviderError("LLM_MAX_OUTPUT_TOKENS must be positive")
         explicit_limit = kwargs.pop("max_tokens", None)
-        # Responses counts reasoning against max_output_tokens. High-effort
-        # tactics can exhaust 2048 tokens before returning any usable Lean.
-        use_ceiling = (self.wire_api == "responses" and budget
-                       and (budget.reasoning_effort in {"xhigh", "max", "ultra"}
-                            or (not retry_read_timeout and budget.reasoning_effort == "high")))
+        # Reasoning can exhaust the initial allowance before any Lean is returned.
+        use_ceiling = (
+            (not retry_read_timeout and os.getenv("LLM_TACTIC_FULL_OUTPUT") == "1")
+            or (self.wire_api == "responses" and budget
+                and (budget.reasoning_effort in {"xhigh", "max", "ultra"}
+                     or (not retry_read_timeout and budget.reasoning_effort == "high")))
+        )
         default_output = limit if use_ceiling else 2048
         output_tokens = min(limit, explicit_limit if explicit_limit is not None else default_output)
         retries = 0
+        has_mirror = len(self.urls) > 1
         while True:
             try:
-                return self._request(messages, max_tokens=output_tokens, tactic_request=not retry_read_timeout, **kwargs)
+                base_url = self.urls[retries % len(self.urls)]
+                return self._request(base_url, messages, max_tokens=output_tokens,
+                                     tactic_request=not retry_read_timeout, **kwargs)
             except OutputLimitReached:
-                if spare_proposal.get() or explicit_limit is not None or output_tokens >= limit or (budget and not budget.calls_left()):
+                if (spare_proposal.get() or explicit_limit is not None or output_tokens >= limit
+                        or (budget and budget.calls_left() <= 0)):
                     raise
                 output_tokens = limit
             except TransientProviderError as exc:
                 # The search can spend the remaining round on a different open goal.
-                if (budget and self.wire_api == "responses" and not retry_read_timeout
+                if (not has_mirror and budget and self.wire_api == "responses" and not retry_read_timeout
                         and isinstance(exc, ProviderReadTimeout)):
                     raise
-                if spare_proposal.get() or retries >= 2 or (budget and not budget.calls_left()):
+                if ((spare_proposal.get() and not has_mirror) or retries >= 2
+                        or (budget and budget.calls_left() <= 0)):
                     raise
                 delay = max(exc.retry_after, 2 ** retries + random.uniform(0, 0.25))
                 # Longer cooldowns belong to the job scheduler, freeing its worker.
                 if delay > 30 or (budget and delay >= budget.remaining()):
                     raise
-                logging.getLogger(__name__).warning("Retrying %s in %.1fs: %s", self.model, delay, exc)
+                target = "mirror" if has_mirror and (retries + 1) % len(self.urls) else "primary"
+                logging.getLogger(__name__).warning("Retrying %s via %s in %.1fs: %s",
+                                                    self.model, target, delay, exc)
                 time.sleep(delay)
                 retries += 1
 

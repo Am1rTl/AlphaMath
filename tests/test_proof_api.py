@@ -171,6 +171,21 @@ class TestProofAPI(unittest.TestCase):
         self.manager.update_call_limit.side_effect = ValueError("Completed search")
         self.assertEqual(self.client.post(path, json=payload).status_code, 409)
 
+    def test_output_limit_control_targets_the_selected_search(self):
+        path = "/api/session/example/control"
+        for value in (None, True, 0, "16000", 1000001):
+            with self.subTest(value=value):
+                payload = {"command": "output-limit", "maxOutputTokens": value}
+                self.assertEqual(self.client.post(path, json=payload).status_code, 422)
+        self.manager.update_output_limit.assert_not_called()
+        task = SimpleNamespace(status="running")
+        self.manager.get_session.return_value = task
+        self.manager.update_output_limit.return_value = "running"
+        payload = {"command": "output-limit", "maxOutputTokens": 16000}
+        response = self.client.post(path, json=payload)
+        self.assertEqual(response.get_json(), {"status": "running", "maxOutputTokens": 16000})
+        self.manager.update_output_limit.assert_called_once_with(task, 16000)
+
 
 if __name__ == "__main__":
     unittest.main()
